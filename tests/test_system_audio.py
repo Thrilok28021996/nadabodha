@@ -62,3 +62,41 @@ def test_audio_source_defaults_and_validation():
     assert Settings().audio_source == "microphone"
     assert Settings.from_dict({"audio_source": "both"}).audio_source == "both"
     assert Settings.from_dict({"audio_source": "nonsense"}).audio_source == "microphone"
+
+
+# -- Stage 1: alignment ----------------------------------------------------
+#
+# The mic and the ScreenCaptureKit helper start at different moments, so the
+# mix has to pad the later track instead of summing both from index 0.
+
+
+def test_mix_wavs_aligns_tracks_by_sample_offset(tmp_path):
+    first = tmp_path / "mic.wav"
+    second = tmp_path / "system.wav"
+    output = tmp_path / "mixed.wav"
+    _write(first, [100, 200, 300, 400])
+    _write(second, [1000, 2000])
+    mix_wavs([first, second], output, offsets=[0, 2])
+    with wave.open(str(output)) as handle:
+        samples = np.frombuffer(handle.readframes(handle.getnframes()), dtype=np.int16)
+    assert samples.tolist() == [100, 200, 1300, 2400]
+
+
+def test_mix_wavs_rejects_a_mismatched_offset_count(tmp_path):
+    path = tmp_path / "a.wav"
+    _write(path, [1, 2])
+    with pytest.raises(SystemAudioError):
+        mix_wavs([path], tmp_path / "out.wav", offsets=[0, 5])
+
+
+def test_first_buffer_time_is_read_from_the_helper_output():
+    from svara.system_audio import parse_first_buffer_time
+
+    output = [
+        "screen capture access=true",
+        "first-buffer 7412.5321",
+        "recording",
+    ]
+    assert parse_first_buffer_time(output) == pytest.approx(7412.5321)
+    assert parse_first_buffer_time(["first-buffer not-a-number"]) is None
+    assert parse_first_buffer_time([]) is None

@@ -15,7 +15,9 @@ PySide6** — there is no Electron, no Node.js and no bundled browser runtime.
 - **Summarize** through a local OpenAI-compatible server such as LM Studio.
 - **Copy** or **save** the transcript as plain text.
 - Every completed recording is kept in the app's `recordings/` folder before
-  transcription, so a pipeline failure can never lose the audio.
+  transcription, so a pipeline failure can never lose the audio. Mic audio is
+  streamed to disk *while* recording, so a crash leaves the take recoverable
+  and the app offers to transcribe it on the next launch.
 - Runtime failures are written to a JSON-lines log for later diagnosis.
 - Catppuccin Mocha (default) and Latte themes, selectable in Settings.
 - Dictation feedback: a short chime when the transcript is ready, a
@@ -75,6 +77,7 @@ Change it in **Settings → Output folder**; app internals stay under
 
 ```
 settings.json      persisted preferences
+staging/           in-progress captures, kept until filed or recovered
 logs/svara.log     JSON-lines runtime log (rotates at 2 MB)
 ```
 
@@ -106,8 +109,11 @@ Settings → **Record from** chooses what a manual recording captures:
 - **Microphone** — the default, one input device.
 - **System audio** — everything other apps play (Zoom, Teams, browser, VLC),
   captured with ScreenCaptureKit; Svara's own sounds are excluded.
-- **Microphone + system audio** — both streams, summed into one 16 kHz mono WAV,
-  so a call has both sides in a single transcript.
+- **Microphone + system audio** — both streams, aligned by their measured
+  start offset and summed into one 16 kHz mono WAV, so a call has both sides in
+  a single transcript. The helper reports the moment its first audio buffer
+  arrived; the microphone records the same clock, so the tracks are padded to
+  match instead of being summed from sample 0.
 
 System audio needs macOS Screen Recording permission for Svara; the first
 attempt prompts, and Settings → Privacy & Security → Screen Recording controls

@@ -14,6 +14,7 @@ from pathlib import Path
 SAMPLE_RATE = 16_000
 CHANNELS = 1
 HELPER_NAME = "svara-system-audio"
+FIRST_BUFFER_PREFIX = "first-buffer"
 
 
 class SystemAudioError(RuntimeError):
@@ -38,10 +39,19 @@ def available() -> bool:
     return sys.platform == "darwin" and helper_path() is not None
 
 
-def mix_wavs(paths: list[Path], output: Path) -> Path:
-    """Mix 16 kHz mono WAVs by summing samples; shorter tracks are zero-padded."""
+def mix_wavs(paths: list[Path], output: Path, offsets: list[int] | None = None) -> Path:
+    """Mix 16 kHz mono WAVs by summing samples; shorter tracks are zero-padded.
+
+    ``offsets`` gives the sample offset each track starts at, which is how the
+    microphone track is aligned against the system-audio track when the two
+    were started at different moments. Without it every track starts at 0.
+    """
     import numpy as np
 
+    if offsets is not None and len(offsets) != len(paths):
+        raise SystemAudioError(
+            f"Alignment needs one offset per track: {len(offsets)} offsets for {len(paths)} tracks"
+        )
     tracks = []
     for path in paths:
         with wave.open(str(path), "rb") as handle:
@@ -51,10 +61,11 @@ def mix_wavs(paths: list[Path], output: Path) -> Path:
         tracks.append(np.frombuffer(frames, dtype=np.int16).astype(np.int32))
     if not tracks:
         raise SystemAudioError("Nothing to mix")
-    length = max(len(track) for track in tracks)
+    starts = [max(0, int(value)) for value in offsets] if offsets is not None else [0] * len(tracks)
+    length = max(len(track) + start for track, start in zip(tracks, starts))
     mixed = np.zeros(length, dtype=np.int32)
-    for track in tracks:
-        mixed[: len(track)] += track
+    for track, start in zip(tracks, starts):
+        mixed[start : start + len(track)] += track
     clipped = np.clip(mixed, -32768, 32767).astype(np.int16)
     with wave.open(str(output), "wb") as handle:
         handle.setnchannels(CHANNELS)
@@ -64,15 +75,36 @@ def mix_wavs(paths: list[Path], output: Path) -> Path:
     return output
 
 
+def parse_first_buffer_time(lines: list[str]) -> float | None:
+    """Read the helper's ``first-buffer <seconds>`` report, if it printed one.
+
+    The helper stamps the moment its first audio buffer arrived on the same
+    monotonic clock the microphone recorder uses, so the two tracks can be
+    aligned instead of summed at index 0.
+    """
+    for line in lines:
+        text = line.strip()
+        if not text.startswith(FIRST_BUFFER_PREFIX):
+            continue
+        try:
+            return float(text[len(FIRST_BUFFER_PREFIX) :].strip())
+        except ValueError:
+            return None
+    return None
+
+
 class SystemAudioRecorder:
     """Runs the helper process for one take and returns a 16 kHz mono WAV."""
 
-    def __init__(self, helper: Path | None = None) -> None:
+    def __init__(self, helper: Path | None = None, directory: Path | None = None) -> None:
         self._helper = helper or helper_path()
+        self._directory = Path(directory) if directory is not None else None
         self._process: subprocess.Popen[str] | None = None
         self._temp_dir: Path | None = None
         self._path: Path | None = None
         self._errors: list[str] = []
+        self._owns_dir = True
+        self.first_sample_time: float | None = None
 
     @property
     def recording(self) -> bool:
@@ -88,9 +120,13 @@ class SystemAudioRecorder:
             return
         for line in process.stderr:
             text = line.strip()
-            if text:
-                self._errors.append(text)
-                del self._errors[:-20]
+            if not text:
+                continue
+            self._errors.append(text)
+            del self._errors[:-20]
+            stamp = parse_first_buffer_time([text])
+            if stamp is not None and self.first_sample_time is None:
+                self.first_sample_time = stamp
 
     def start(self) -> Path:
         if self._process is not None:
@@ -100,9 +136,19 @@ class SystemAudioRecorder:
                 "System audio capture is unavailable: the ScreenCaptureKit helper is missing."
             )
         assert self._helper is not None
-        self._temp_dir = Path(tempfile.mkdtemp(prefix="svara-system-"))
+        if self._directory is not None:
+            try:
+                self._directory.mkdir(parents=True, exist_ok=True)
+            except OSError as error:
+                raise SystemAudioError(f"Could not prepare system audio capture: {error}") from error
+            self._temp_dir = self._directory
+            self._owns_dir = False
+        else:
+            self._temp_dir = Path(tempfile.mkdtemp(prefix="svara-system-"))
+            self._owns_dir = True
         self._path = self._temp_dir / "system.wav"
         self._errors = []
+        self.first_sample_time = None
         try:
             self._process = subprocess.Popen(
                 [str(self._helper), str(self._path)],
@@ -153,10 +199,13 @@ class SystemAudioRecorder:
         return self._path
 
     def _cleanup(self) -> None:
-        if self._temp_dir and self._temp_dir.exists():
+        # Only remove a directory this recorder created: a caller-supplied one is
+        # a shared capture session that also holds the microphone track.
+        if self._owns_dir and self._temp_dir and self._temp_dir.exists():
             shutil.rmtree(self._temp_dir, ignore_errors=True)
         self._temp_dir = None
         self._path = None
+        self._owns_dir = False
 
     def cleanup(self) -> None:
         self._cleanup()

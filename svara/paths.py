@@ -42,6 +42,15 @@ def logs_dir() -> Path:
     return user_data_dir() / "logs"
 
 
+def staging_dir() -> Path:
+    """Where in-progress captures live so a crash leaves them recoverable.
+
+    Unlike the temporary directory, this survives a reboot, which is what makes
+    "recover yesterday's unfinished recording" possible.
+    """
+    return user_data_dir() / "staging"
+
+
 def settings_path() -> Path:
     return user_data_dir() / "settings.json"
 
