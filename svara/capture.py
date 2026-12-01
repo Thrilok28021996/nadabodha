@@ -63,13 +63,24 @@ def write_meta(
     sample_rate: int = 16000,
     channels: int = 1,
     sources: list[str] | None = None,
+    first_sample_times: dict[str, float] | None = None,
 ) -> Path:
-    """Record what is needed to describe a take after a crash."""
+    """Record what is needed to describe a take after a crash.
+
+    ``first_sample_times`` keeps the shared-clock reading of each track's first
+    block, which is what lets a recovered take still be aligned instead of
+    mixing two tracks that started a second apart.
+    """
     payload = {
         "started_at": (started_at or datetime.now(timezone.utc)).isoformat(),
         "sample_rate": int(sample_rate),
         "channels": int(channels),
         "sources": list(sources or []),
+        "first_sample_times": {
+            str(name): float(value)
+            for name, value in (first_sample_times or {}).items()
+            if value is not None
+        },
     }
     path = Path(session) / META_NAME
     path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
@@ -146,6 +157,44 @@ def _has_audio(session: Path) -> Path | None:
         if wav.stat().st_size > 44:
             return wav
     return None
+
+
+def recover_audio(take: UnfinishedTake, sample_rate: int = 16000) -> Path:
+    """Turn an unfinished session into one playable WAV, keeping both tracks.
+
+    A microphone + system-audio take has two halves. Recovering only the system
+    track would silently drop the user's own voice, so both are finalised and
+    aligned using the first-block readings stored in the session metadata.
+    """
+    session = take.session
+    mic_raw = session / RAW_NAME
+    system = session / "system.wav"
+    mic: Path | None = None
+    if mic_raw.is_file() and mic_raw.stat().st_size >= 2:
+        try:
+            mic = finalize_raw(mic_raw, session / "mic.wav", sample_rate)
+        except (OSError, ValueError):
+            mic = None
+    system_ok = system.is_file() and system.stat().st_size > 44
+    if mic is None and not system_ok:
+        raise ValueError("the capture contains no usable audio")
+    if mic is not None and system_ok:
+        from .system_audio import mix_wavs  # local import: keeps module import acyclic
+
+        readings = [None, None]
+        times = read_meta(session).get("first_sample_times")
+        if isinstance(times, dict):
+            readings = [times.get("microphone"), times.get("system")]
+        try:
+            offsets = audio_offsets(
+                [float(value) if value is not None else None for value in readings], sample_rate
+            )
+        except (TypeError, ValueError):
+            offsets = [0, 0]
+        return mix_wavs([mic, system], session / "recovered.wav", offsets=offsets)
+    if mic is not None:
+        return mic
+    return system
 
 
 def find_unfinished(root: Path) -> list[UnfinishedTake]:

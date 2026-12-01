@@ -84,3 +84,52 @@ def test_offsets_never_go_negative():
     offsets = capture.audio_offsets([5.0, 4.0], sample_rate=16000)
     assert all(value >= 0 for value in offsets)
     assert offsets == [16000, 0]
+
+
+# -- recovering a two-track take ------------------------------------------
+#
+# Recovering only the system track would silently drop the user's own voice.
+
+
+def _wav(session: Path, name: str, samples) -> Path:
+    path = session / name
+    with wave.open(str(path), "wb") as handle:
+        handle.setnchannels(1)
+        handle.setsampwidth(2)
+        handle.setframerate(16000)
+        handle.writeframes(np.array(samples, dtype=np.int16).tobytes())
+    return path
+
+
+def test_recovery_keeps_both_tracks_and_aligns_them(tmp_path):
+    session = capture.new_session(tmp_path)
+    _raw(session, samples=4, value=100)  # microphone, 4 samples
+    _wav(session, "system.wav", [1000, 2000, 3000, 4000])
+    capture.write_meta(
+        session,
+        started_at=datetime.now(timezone.utc),
+        first_sample_times={"microphone": 100.0, "system": 100.5},
+    )
+
+    take = capture.find_unfinished(tmp_path)[0]
+    audio = capture.recover_audio(take)
+
+    with wave.open(str(audio), "rb") as handle:
+        samples = np.frombuffer(handle.readframes(handle.getnframes()), dtype=np.int16)
+    # The microphone started first, so the system track is padded by 8000
+    # samples and the mixed file spans that pad plus the longer track.
+    assert len(samples) == 4 + 8000
+    assert samples[:4].tolist() == [100, 100, 100, 100]
+    assert samples[8000:8004].tolist() == [1000, 2000, 3000, 4000]
+
+
+def test_recovery_of_a_microphone_only_take_returns_its_wav(tmp_path):
+    session = capture.new_session(tmp_path)
+    _raw(session, samples=8, value=42)
+    capture.write_meta(session, started_at=datetime.now(timezone.utc))
+
+    take = capture.find_unfinished(tmp_path)[0]
+    audio = capture.recover_audio(take)
+
+    with wave.open(str(audio), "rb") as handle:
+        assert handle.getnframes() == 8

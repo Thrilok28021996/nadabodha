@@ -236,7 +236,8 @@ class MainWindow(QMainWindow):
         self._refresh_permissions()
 
         self.log.info("ui", "Main window ready")
-        self._recover_unfinished_capture()
+        # After the event loop starts, so the prompt has a parent window to sit on.
+        QTimer.singleShot(400, self._recover_unfinished_capture)
 
     # ------------------------------------------------------------------ UI
 
@@ -635,7 +636,16 @@ class MainWindow(QMainWindow):
             return
         self._capture_session = session
         try:
-            capture.write_meta(session, started_at=started_at, sample_rate=SAMPLE_RATE, sources=started)
+            capture.write_meta(
+                session,
+                started_at=started_at,
+                sample_rate=SAMPLE_RATE,
+                sources=started,
+                first_sample_times={
+                    "microphone": self.recorder.first_sample_time,
+                    "system": self.system_recorder.first_sample_time,
+                },
+            )
         except OSError:
             pass
         self._record_sources = started
@@ -734,13 +744,8 @@ class MainWindow(QMainWindow):
             self.log.info("recorder", "Recovery declined", {"session": str(take.session)})
             return
         try:
-            if take.audio.suffix.lower() == ".wav":
-                audio = take.audio
-            else:
-                audio = capture.finalize_raw(
-                    take.audio, take.session / "recovered.wav", sample_rate=SAMPLE_RATE
-                )
-        except (OSError, ValueError) as error:
+            audio = capture.recover_audio(take, sample_rate=SAMPLE_RATE)
+        except (OSError, ValueError, SystemAudioError) as error:
             self.log.error("recorder", "Could not recover the unfinished recording", error)
             self._set_idle_status(f"Could not recover the unfinished recording: {error}", kind="error")
             return
