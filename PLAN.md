@@ -126,6 +126,56 @@ self-reported; the bake-off exists because they cannot be trusted as-is.
 green; transcription of a 10 s dictation take meets the 1.0 s bar, or the
 measured number is reported and Stage 4 pulls in-speech decoding forward.
 
+### Stage 3 outcome: Whisper stays, meetings move to the GPU
+
+Fluid Speech Pro was measured and **not adopted**. `scripts/bench_models.py`, four
+real recordings (140-185 s) plus the hour-long take, warm, same machine:
+
+| Audio | whisper-mlx | whisper-cpu (beam 5 + VAD) | fluid-pro | fluid-clean |
+| --- | --- | --- | --- | --- |
+| 140 s | 6.98 s | 36.02 s | 3.84 s | 3.69 s |
+| 144 s | 8.60 s | 43.97 s | 11.60 s | 6.87 s |
+| 175 s | 7.91 s | 46.98 s | 13.40 s | 5.44 s |
+| 185 s | 8.19 s | 24.30 s | 4.80 s | 4.33 s |
+| 3621 s | 331.7 s | not run | 103.5 s | not run |
+
+The deciding evidence is the text, not the clock. Fluid is verbatim, so it keeps
+every "uh" and "um", and its clean mode removes fillers at the cost of
+punctuation and casing ("...accuracy of it I don't think we'll go with the
+speaker labels..."), plus word errors the others do not make ("what all model",
+"automatical checking"). Word overlap with today's beam-5 output on the same
+file: whisper-cpu 91.8%, fluid-clean 87.3%, fluid-pro 77.8%.
+
+So the winner is the model already installed. Meetings move from the CPU beam-5
+path to MLX.
+
+Correction, measured after the first pass of this section: the `whisper-mlx`
+column above is the *dictation* configuration. Meetings cannot use it — they keep
+auto-detection and timestamps, and timestamp tokens are what cost the time, not
+language detection (measured on the same 140 s file: `en` + timestamps 17.56 s,
+`en` + no timestamps 5.90 s). Re-measured in the meeting configuration on that
+file:
+
+| Backend (meeting flags) | Wall clock | RTF | Chars |
+| --- | --- | --- | --- |
+| GPU (MLX, auto + timestamps) | 11.06 s | 0.079 | 1059 |
+| CPU (beam 5 + VAD) | 31.16 s | 0.222 | 1026 |
+
+**2.8x faster for 94.9% of the same words** — not the 3-6x the first table
+implied. GPU wall clock also varied between 11.06 s and 18.10 s across runs on
+the same file, so treat it as 11-18 s rather than a point figure. The win
+justifies the change because it grows with length: the one-hour take decoded in
+332 s on the GPU against an estimated 30+ minutes on the CPU.
+
+The CPU path stays reachable through `stt_backend=cpu` for a recording the GPU
+decodes badly. That is the real cost: `mlx_whisper` has no beam search and no
+VAD, and on this file it dropped the capitalisation the CPU path produced.
+
+Because the winner covers both jobs, nothing is dropped: Whisper remains the one
+model, now on one backend, which is the consolidation this plan set out to get.
+Fluid is also `transcribe_stream`-less by its own documentation, so it could
+never have carried Stage 4.
+
 ## Stage 4 - streaming partials
 
 1. Partial text appears in the floating pill only (never typed into the target

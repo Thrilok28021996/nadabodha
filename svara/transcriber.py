@@ -301,16 +301,18 @@ def _is_mlx_stream_affinity_error(error: BaseException) -> bool:
 
 
 class Transcriber:
-    """Transcribe audio, on the GPU (MLX) for dictation and the CPU otherwise.
+    """Transcribe audio, on the Apple GPU (MLX) through the one Whisper model.
 
-    Both backends run the same large-v3-turbo weights. The GPU is used for short
-    dictation takes, where the fixed per-call cost dominates: 1.1s against
-    5.9s on the CPU for a 6.4 s clip.
+    Both backends run the same large-v3-turbo weights. The GPU is the default for
+    every job: 1.1s against 5.9s on the CPU for a 6.4 s dictation clip, and
+    roughly 2-3x faster on a real meeting recording (11-18s against 31s for 140 s
+    of audio) with 95% of the same words. The gap widens with length: a one-hour
+    take decoded in 332 s on the GPU (`scripts/bench_models.py`).
 
-    Recordings and imports deliberately stay on the CPU path. ``mlx_whisper``
-    implements neither beam search nor VAD, so routing them through the GPU
-    would silently change how meetings are decoded -- a different algorithm, not
-    just a different device, and not what this app has been verified against.
+    The CPU path stays, for two reasons. It is the fallback when MLX is absent or
+    Metal is unavailable, and ``stt_backend=cpu`` restores it deliberately.
+    ``mlx_whisper`` implements neither beam search nor VAD, so a recording that
+    decodes badly on the GPU can be retried with both.
     """
 
     def __init__(
@@ -367,10 +369,9 @@ class Transcriber:
     def plan(self, allow_gpu: bool | None = None) -> tuple[bool, str, str]:
         """``(use_mlx, repo, marker_file)`` for one transcription call.
 
-        ``allow_gpu=False`` forces the CPU path for that call. That is what keeps
-        recordings and imports on exactly the decoding they have always used:
-        mlx_whisper implements neither beam search nor VAD, so sending meetings
-        through it would silently change their accuracy.
+        ``allow_gpu=False`` forces the CPU path for that call, which is how the
+        beam-5 + VAD decoding stays reachable when a recording decodes badly on
+        the GPU.
         """
         use_mlx = self.use_mlx and allow_gpu is not False
         if use_mlx:
@@ -581,8 +582,8 @@ class Transcriber:
         them.
 
         ``allow_gpu`` gates the GPU backend for this call alone. Pass ``False``
-        for recordings and imports so they keep the CPU path's beam search and
-        VAD, neither of which mlx_whisper implements.
+        to force the beam-5 + VAD decoding on the CPU, which mlx_whisper does not
+        implement and which a recording that decodes badly may need.
 
         If the GPU path fails with MLX's thread-affinity error
         (``There is no Stream(gpu, N) in current thread``) the failure is
