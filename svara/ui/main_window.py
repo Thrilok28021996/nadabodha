@@ -217,6 +217,7 @@ class MainWindow(QMainWindow):
         self._record_sources: list[str] = []
         self._capture_session: Path | None = None
         self._current_note: Note | None = None
+        self._partial_logged = False
         self._dictation_audio: Path | None = None
 
         self._timer = QTimer(self)
@@ -914,6 +915,7 @@ class MainWindow(QMainWindow):
         self._started_at = time.monotonic()
         self._timer.start()
         self.dictate_button.setText("Stop dictation")
+        self._partial_logged = False
         if self.settings.dictation_partials:
             self.partials.start(
                 self._transcriber(), self.recorder, transcribe_options("dictation", self.settings)
@@ -1012,8 +1014,15 @@ class MainWindow(QMainWindow):
 
     def _on_partial_text(self, text: str) -> None:
         """Live preview while speaking. Pill only: nothing is typed yet."""
-        if self.dictation.dictating:
-            self._banner_message(f"Listening… {text}", timeout_ms=0)
+        if not self.dictation.dictating:
+            return
+        if not self._partial_logged:
+            # One record per take: the difference between "previews are off",
+            # "no decode finished" and "the pill is not visible" is otherwise
+            # impossible to tell from outside.
+            self._partial_logged = True
+            self.log.info("dictation", "First preview shown", {"chars": len(text)})
+        self._banner_message(f"Listening… {text}", timeout_ms=0)
 
     def _write_note_transcript(self, text: str) -> Path | None:
         note = self._current_note
