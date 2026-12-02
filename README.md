@@ -14,10 +14,10 @@ PySide6** — there is no Electron, no Node.js and no bundled browser runtime.
   finish. The text is appended to the transcript and pasted at the cursor.
 - **Summarize** through a local OpenAI-compatible server such as LM Studio.
 - **Copy** or **save** the transcript as plain text.
-- Every completed recording is kept in the app's `recordings/` folder before
-  transcription, so a pipeline failure can never lose the audio. Mic audio is
-  streamed to disk *while* recording, so a crash leaves the take recoverable
-  and the app offers to transcribe it on the next launch.
+- Every completed recording becomes a **note**: one Markdown file holding its
+transcript and summary, with the audio beside it. Mic audio is streamed to disk
+  *while* recording, so a crash leaves the take recoverable and the app offers
+  to transcribe it on the next launch.
 - Runtime failures are written to a JSON-lines log for later diagnosis.
 - Catppuccin Mocha (default) and Latte themes, selectable in Settings.
 - Dictation feedback: a short chime when the transcript is ready, a
@@ -28,7 +28,8 @@ PySide6** — there is no Electron, no Node.js and no bundled browser runtime.
 - **System audio capture**: record other apps (meetings, calls, videos) through
   ScreenCaptureKit, either on its own or mixed with the microphone, so both
   sides of a call land in one transcript. Needs Screen Recording permission.
-- Library window (⌘L) to browse past recordings, transcripts and summaries.
+- Library window (⌘L) to browse the notes, re-transcribe a recording,
+  summarize, reveal in Finder or delete.
 - Drag an audio file onto the window to transcribe it, plus menu shortcuts:
   Import (⌘O), Record (⌘R), Save (⌘S), Copy transcript (⇧⌘C), Summarize (⌘↩).
 - Subtitle export (SRT/VTT) with Whisper segment timings, and summary-server
@@ -64,13 +65,22 @@ uses a different user-data directory.
 ## Where data lives
 
 Generated files go to the configured output folder — `/Volumes/personal/meetings`
-by default:
+by default. One folder per day, one Markdown file per note:
 
 ```
-recordings/     completed WAV takes (kept)
-transcripts/    transcript-<timestamp>.txt (auto-saved after transcription)
-summaries/      summary-<timestamp>.md (auto-saved when a summary is produced)
+2026-12-01/
+  dictation.md      the day's dictation, one "## HH:MM" heading per take
+  meeting-17-03.md  frontmatter, then "## Transcript" and "## Summary"
+  meeting-17-03.wav the recording, same stem as its note
+imported/
+  2026-12-01-customer-call.md
+  2026-12-01-customer-call.wav   a copy; your original file is untouched
 ```
+
+A note is identified by its filename, not by a database: the `.md` and the audio
+that share a stem are one note, so a title survives being moved in Finder.
+Dictation keeps no audio — its take is discarded as soon as the text is
+delivered — and therefore has no segment timings to export.
 
 Change it in **Settings → Output folder**; app internals stay under
 `~/Library/Application Support/Svara/`:

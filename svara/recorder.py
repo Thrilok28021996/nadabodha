@@ -95,6 +95,7 @@ class Recorder:
         self._sumsq = 0.0
         self._output: Path | None = None
         self._started_at: float | None = None
+        self._default_root: Path | None = None
         self.first_sample_time: float | None = None
         self.last_rms = 0.0
 
@@ -115,7 +116,11 @@ class Recorder:
 
     # -- capture -----------------------------------------------------------
 
-    def start(self, directory: Path | None = None) -> Path:
+    def set_default_root(self, root: Path | None) -> None:
+        """Where takes are staged when no directory is passed explicitly."""
+        self._default_root = Path(root) if root is not None else None
+
+    def start(self, directory: Path | None = None, kind: str = "recording") -> Path:
         if self._stream is not None:
             raise RecorderError("Recording already in progress")
         if directory is not None:
@@ -126,7 +131,7 @@ class Recorder:
                 raise RecorderError(f"Could not create a capture session: {error}") from error
         else:
             try:
-                session = capture.new_session(Path(tempfile.gettempdir()))
+                session = capture.new_session(self._default_root or Path(tempfile.gettempdir()))
             except OSError as error:
                 raise RecorderError(f"Could not create a capture session: {error}") from error
         self._session = session
@@ -182,6 +187,7 @@ class Recorder:
                 sample_rate=self._sample_rate,
                 channels=self._channels,
                 sources=["microphone"],
+                kind=kind,
             )
         except OSError:
             # Metadata is only needed to describe a recovered take; losing it

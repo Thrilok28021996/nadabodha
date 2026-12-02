@@ -31,7 +31,18 @@ from ..dictation import DictationController
 from ..hotkey import CarbonHotkey
 from ..logging_setup import AppLogger
 from ..macos import accessibility_trusted, display_hotkey, open_accessibility_settings, request_accessibility
-from ..output import OutputError, ensure_output_root, save_recording, save_summary, save_transcript
+from ..notes import (
+    Note,
+    NoteError,
+    append_dictation,
+    create_import_note,
+    create_meeting_note,
+    delete_note,
+    ensure_root,
+    read_note,
+    write_summary,
+    write_transcript,
+)
 from ..paste import CLIPBOARD_ONLY, FAILED, NO_ACCESSIBILITY, PASTED, SECURE_INPUT, copy_to_clipboard, paste_at_cursor
 from ..recorder import SAMPLE_RATE, Recorder, RecorderError, persist_recording
 from ..settings import Settings
@@ -181,6 +192,7 @@ class MainWindow(QMainWindow):
         self.settings_path = Path(settings_path)
         self.log = logger
         self.recorder = Recorder(input_device=settings.input_device)
+        self.recorder.set_default_root(paths.staging_dir())
         self.system_recorder = SystemAudioRecorder()
         self._transcriber_instance: Transcriber | None = None
         self._transcriber_key: tuple[str, str, str] | None = None
@@ -201,6 +213,8 @@ class MainWindow(QMainWindow):
         self._segments: list[Segment] = []
         self._record_sources: list[str] = []
         self._capture_session: Path | None = None
+        self._current_note: Note | None = None
+        self._dictation_audio: Path | None = None
 
         self._timer = QTimer(self)
         self._timer.setInterval(500)
@@ -531,26 +545,75 @@ class MainWindow(QMainWindow):
 
     def _open_library(self) -> None:
         dialog = LibraryDialog(self._output_root(), self)
-        dialog.open_transcript.connect(self._load_transcript_file)
-        dialog.transcribe_requested.connect(lambda path: self._start_import(Path(path)))
+        dialog.open_note.connect(self._load_transcript_file)
+        dialog.transcribe_requested.connect(self._retranscribe_note)
         dialog.summarize_requested.connect(self._summarize_transcript_file)
+        dialog.delete_requested.connect(self._delete_note)
         dialog.exec()
 
     def _load_transcript_file(self, path: str) -> None:
-        target = Path(path)
         try:
-            text = target.read_text(encoding="utf-8")
-        except OSError as error:
-            self.log.error("library", "Could not read transcript", error)
-            QMessageBox.warning(self, "Library", f"Could not read {target.name}: {error}")
+            note = read_note(Path(path))
+        except NoteError as error:
+            self.log.error("library", "Could not read the note", error)
+            QMessageBox.warning(self, "Library", f"Could not read {Path(path).name}: {error}")
             return
-        self.transcript.setPlainText(text)
-        self.summary.clear()
+        self._current_note = note
         self._segments = []
+        self.transcript.setPlainText(note.transcript)
+        self.summary.setPlainText(note.summary)
+        self._saved_transcript = note.transcript
+        self._saved_transcript_path = note.path
         self._update_buttons()
-        self._saved_transcript = text
-        self._saved_transcript_path = target
-        self._set_idle_status(f"Loaded {target.name}", kind="success")
+        self._set_idle_status(f"Loaded {note.title or note.name}", kind="success")
+
+    def _retranscribe_note(self, path: str) -> None:
+        if self._busy:
+            return
+        try:
+            note = read_note(Path(path))
+        except NoteError as error:
+            QMessageBox.warning(self, "Re-transcribe", str(error))
+            return
+        if note.audio is None:
+            QMessageBox.information(self, "Re-transcribe", "This note has no audio to re-transcribe.")
+            return
+        self._current_note = note
+        self._segments = []
+        self.transcript.clear()
+        self.summary.clear()
+        self._set_idle_status(f"Re-transcribing {note.name}…", kind="busy")
+        self._transcribe(note.audio, origin="transcription")
+
+    def _delete_note(self, path: str) -> None:
+        try:
+            note = read_note(Path(path))
+        except NoteError as error:
+            QMessageBox.warning(self, "Delete", str(error))
+            return
+        extra = " and its audio" if note.audio else ""
+        answer = QMessageBox.question(
+            self,
+            "Delete note",
+            f"Delete “{note.title or note.name}”{extra}?\n\nThis cannot be undone.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        try:
+            delete_note(note)
+        except NoteError as error:
+            QMessageBox.warning(self, "Delete", str(error))
+            return
+        if self._current_note is not None and self._current_note.path == note.path:
+            self._current_note = None
+            self._saved_transcript_path = None
+            self._saved_transcript = ""
+            self.transcript.clear()
+            self.summary.clear()
+        self.log.info("library", "Note deleted", {"path": str(note.path)})
+        self._set_idle_status(f"Deleted {note.title or note.name}", kind="success")
 
     def _summarize_transcript_file(self, path: str) -> None:
         if self._busy:
@@ -760,19 +823,28 @@ class MainWindow(QMainWindow):
 
     def _prepare_output_folder(self) -> None:
         try:
-            root = ensure_output_root(self._output_root())
-        except OutputError as error:
+            root = ensure_root(self._output_root())
+        except NoteError as error:
             self.log.warn("output", str(error))
             self._set_idle_status(str(error))
             return
         self.log.info("output", "Output folder ready", {"path": str(root)})
 
     def _handle_completed_recording(self, recorded: Path, origin: str) -> None:
+        if origin == "dictation":
+            # Dictation keeps no audio: the take is transcribed straight from its
+            # staging session, which is discarded once the text has landed.
+            self._dictation_audio = Path(recorded)
+            self._transcribe(Path(recorded), origin=origin)
+            return
         try:
-            saved = save_recording(recorded, self._output_root())
-            self.log.info("output", "Recording saved", {"path": str(saved), "origin": origin})
-            self._set_idle_status(f"Recording saved to {saved}")
-        except (OutputError, OSError) as error:
+            note = create_meeting_note(
+                self._output_root(), datetime.now(timezone.utc), audio_source=recorded
+            )
+            self._current_note = note
+            self.log.info("output", "Note created", {"path": str(note.path), "origin": origin})
+            self._set_idle_status(f"Recording saved to {note.path.parent}")
+        except (NoteError, OSError) as error:
             self.log.warn("output", f"Output folder unavailable: {error}")
             try:
                 saved = persist_recording(recorded, paths.recordings_dir())
@@ -784,10 +856,25 @@ class MainWindow(QMainWindow):
                 return
             self.log.info("recorder", "Recording saved to app storage", {"path": str(saved)})
             self._set_idle_status(f"Output folder unavailable — saved to {saved}")
+            self._release_capture(recorded)
+            self._transcribe(saved, origin=origin)
+            return
+        self._release_capture(recorded)
+        assert note.audio is not None
+        self._transcribe(note.audio, origin=origin)
+
+    def _release_capture(self, recorded: Path) -> None:
         self.recorder.cleanup_after_persist(recorded)
         self.system_recorder.cleanup()
-        self._capture_session = None
-        self._transcribe(saved, origin=origin)
+        session, self._capture_session = self._capture_session, None
+        if session is None:
+            parent = Path(recorded).parent
+            session = parent if parent.name.startswith(capture.SESSION_PREFIX) else None
+        if session is not None and session.exists():
+            # The window owns the session (it is shared by both recorders), so
+            # releasing it here covers the case the recorder itself never ran.
+            capture.mark_finished(session)
+            capture.discard(session)
 
     def _reset_record_button(self) -> None:
         self.record_button.setText("Start recording")
@@ -856,10 +943,19 @@ class MainWindow(QMainWindow):
             self._banner_message("No speech detected", BANNER_ERROR, 4000)
             self._set_idle_status(self._empty_dictation_message(), kind="error")
             return
-        existing = self.transcript.toPlainText().strip()
-        self.transcript.setPlainText(f"{existing}\n{text}" if existing else text)
+        try:
+            log_path = append_dictation(self._output_root(), datetime.now(timezone.utc), text)
+            log_text = log_path.read_text(encoding="utf-8")
+            self.transcript.setPlainText(log_text)
+            self._saved_transcript = log_text
+            self._saved_transcript_path = log_path
+            self.log.info("dictation", "Appended to the daily log", {"path": str(log_path)})
+        except (NoteError, OSError) as error:
+            # The paste still matters even when the log cannot be written: the
+            # text is on its way to another app either way.
+            self.log.warn("output", "Could not append to the dictation log", str(error))
+            self._set_idle_status(f"Dictated text not logged: {error}", kind="error")
         self._update_buttons()
-        self._autosave_transcript()
         if not self.settings.dictation_paste_enabled:
             self._dictation_feedback(text, copied=False)
             self._banner_message("Added to the transcript", BANNER_SUCCESS, 2000)
@@ -899,6 +995,31 @@ class MainWindow(QMainWindow):
             self._banner_message("Could not copy the text", BANNER_ERROR, 4000)
         self._dictation_feedback(text, copied=(result != FAILED), failed=(result == FAILED))
         self._show_paste_toast(text, result)
+
+    def _write_note_transcript(self, text: str) -> Path | None:
+        note = self._current_note
+        if note is None:
+            return None
+        note = write_transcript(note, text, model=self._transcriber().active_repo)
+        self._current_note = note
+        self._saved_transcript = text
+        self._saved_transcript_path = note.path
+        self.log.info("output", "Transcript written to note", {"path": str(note.path)})
+        return note.path
+
+    def _discard_dictation_take(self) -> None:
+        audio, self._dictation_audio = self._dictation_audio, None
+        if audio is None:
+            return
+        session = Path(audio).parent
+        if session.name.startswith(capture.SESSION_PREFIX):
+            capture.discard(session)
+            self.log.info("dictation", "Discarded the dictation audio", {"session": str(session)})
+            return
+        try:
+            Path(audio).unlink(missing_ok=True)
+        except OSError:
+            pass
 
     def _empty_dictation_message(self) -> str:
         if self.recorder.last_rms < 0.001:
@@ -1102,6 +1223,7 @@ class MainWindow(QMainWindow):
         self.log.info("transcription", "Transcription completed", {"origin": origin, "chars": len(text)})
         if origin == "dictation":
             self._insert_dictation(text)
+            self._discard_dictation_take()
             return
         self._segments = list(result.segments)
         self.transcript.setPlainText(text)
@@ -1111,13 +1233,10 @@ class MainWindow(QMainWindow):
             return
         status = "Transcript ready."
         try:
-            saved = save_transcript(self._output_root(), text)
-            self._saved_transcript = text
-            self._saved_transcript_path = saved
-            self.log.info("output", "Transcript saved", {"path": str(saved)})
-            status = f"Transcript ready — saved to {saved}"
-        except (OutputError, OSError) as error:
-            self.log.warn("output", "Could not save transcript", str(error))
+            saved = self._write_note_transcript(text)
+            status = f"Transcript ready — saved to {saved}" if saved else status
+        except (NoteError, OSError) as error:
+            self.log.warn("output", "Could not write the note", str(error))
         self._set_idle_status(status, kind="success")
         if self._should_auto_summarize():
             self._start_summary(auto=True)
@@ -1132,6 +1251,7 @@ class MainWindow(QMainWindow):
             # Dictation happens in another app: a modal here steals focus from
             # the user's work, so the banner carries the failure instead.
             self._banner_message("Transcription failed", BANNER_ERROR, 5000)
+            self._discard_dictation_take()
         else:
             QMessageBox.warning(self, "Transcription", message)
         self._schedule_watch_drain()
@@ -1184,12 +1304,13 @@ class MainWindow(QMainWindow):
         self._summary_worker = None
         self.summary.setPlainText(text)
         status = "Summary ready."
-        try:
-            saved = save_summary(self._output_root(), text)
-            self.log.info("output", "Summary saved", {"path": str(saved)})
-            status = f"Summary ready — saved to {saved}"
-        except (OutputError, OSError) as error:
-            self.log.warn("output", "Could not save summary", str(error))
+        if self._current_note is not None:
+            try:
+                self._current_note = write_summary(self._current_note, text)
+                self.log.info("output", "Summary saved", {"path": str(self._current_note.path)})
+                status = f"Summary ready — saved to {self._current_note.path}"
+            except (NoteError, OSError) as error:
+                self.log.warn("output", "Could not save summary", str(error))
         self._set_idle_status(status, kind="success")
         self.log.info("summary", "Summary completed", {"chars": len(text)})
         self._update_buttons()
@@ -1261,8 +1382,20 @@ class MainWindow(QMainWindow):
         self._segments = []
         self.transcript.clear()
         self.summary.clear()
-        self.log.info("import", "Importing audio", {"path": str(path)})
-        self._transcribe(path, origin="transcription")
+        try:
+            note = create_import_note(
+                self._output_root(), datetime.now(timezone.utc), path.name, audio_source=path
+            )
+        except (NoteError, OSError) as error:
+            self.log.error("import", "Could not import the file", error)
+            self._set_idle_status(f"Could not import {path.name}: {error}", kind="error")
+            QMessageBox.warning(self, "Import", f"Could not import {path.name}: {error}")
+            self._schedule_watch_drain()
+            return
+        self._current_note = note
+        self.log.info("import", "Importing audio", {"path": str(path), "note": str(note.path)})
+        assert note.audio is not None
+        self._transcribe(note.audio, origin="transcription")
 
     def _on_watch_file(self, path: str) -> None:
         audio = Path(path)
@@ -1396,16 +1529,16 @@ class MainWindow(QMainWindow):
         if not text.strip():
             return
         try:
+            if self._current_note is not None:
+                self._current_note = write_transcript(self._current_note, text)
+                self._saved_transcript = text
+                self._saved_transcript_path = self._current_note.path
+                return
             if self._saved_transcript_path is not None:
                 self._saved_transcript_path.write_text(text, encoding="utf-8")
-                saved = self._saved_transcript_path
-            else:
-                saved = save_transcript(self._output_root(), text)
-        except (OSError, OutputError) as error:
-            self.log.warn("output", "Could not autosave transcript", str(error))
-            return
-        self._saved_transcript = text
-        self._saved_transcript_path = saved
+                self._saved_transcript = text
+        except (OSError, NoteError) as error:
+            self.log.warn("output", "Could not autosave the note", str(error))
 
     def _confirm_transcript_saved(self) -> bool:
         text = self.transcript.toPlainText()
@@ -1429,18 +1562,20 @@ class MainWindow(QMainWindow):
     def _save_transcript_now(self) -> bool:
         text = self.transcript.toPlainText()
         try:
-            if self._saved_transcript_path is not None:
+            if self._current_note is not None:
+                self._current_note = write_transcript(self._current_note, text)
+                self._saved_transcript = text
+                self._saved_transcript_path = self._current_note.path
+            elif self._saved_transcript_path is not None:
                 self._saved_transcript_path.write_text(text, encoding="utf-8")
-                saved = self._saved_transcript_path
+                self._saved_transcript = text
             else:
-                saved = save_transcript(self._output_root(), text)
-        except (OSError, OutputError) as error:
-            self.log.error("transcript", "Could not save transcript", error)
+                raise NoteError("there is no note to save this text into")
+        except (OSError, NoteError) as error:
+            self.log.error("transcript", "Could not save the note", error)
             QMessageBox.warning(self, "Save", f"Could not save the transcript: {error}")
             return False
-        self._saved_transcript = text
-        self._saved_transcript_path = saved
-        self._set_idle_status(f"Transcript saved to {saved}")
+        self._set_idle_status(f"Transcript saved to {self._saved_transcript_path}")
         return True
 
     def closeEvent(self, event) -> None:  # noqa: N802 - Qt override

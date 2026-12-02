@@ -1,81 +1,39 @@
-"""Read the generated recordings/transcripts/summaries as a browsable library."""
+"""Browse the notes in the output folder.
+
+A note is one Markdown file: a meeting, an import, or a day's dictation log.
+Audio sits beside its note with the same stem, so the listing never has to guess
+which transcript belongs to which recording.
+"""
 
 from __future__ import annotations
 
-import wave
-from dataclasses import dataclass
-from datetime import datetime
 from pathlib import Path
 
-FOLDERS = ("recordings", "transcripts", "summaries")
-KIND_BY_SUFFIX = {".wav": "Recording", ".txt": "Transcript", ".md": "Summary"}
+from .notes import Note, list_notes
+
+#: Suffixes the "Re-transcribe" action can read, kept next to the scan so the
+#: dialog and the note format cannot drift apart.
+AUDIO_SUFFIXES = (".wav", ".mp3", ".m4a", ".ogg", ".flac", ".aac", ".aiff", ".wma")
+
+SOURCE_LABELS = {
+    "meeting": "Meeting",
+    "import": "Import",
+    "dictation": "Dictation",
+}
 
 
-@dataclass(frozen=True)
-class LibraryItem:
-    kind: str
-    path: Path
-    modified: float
-    size: int
-    duration: float | None = None
-
-    @property
-    def name(self) -> str:
-        return self.path.name
-
-    @property
-    def when(self) -> datetime:
-        return datetime.fromtimestamp(self.modified)
-
-    @property
-    def detail(self) -> str:
-        if self.duration is not None:
-            minutes, seconds = divmod(int(self.duration), 60)
-            return f"{minutes}:{seconds:02d} · {self.size / 1e6:.1f} MB"
-        return f"{self.size / 1000:.0f} kB"
+def scan_library(root: Path, limit: int = 300) -> list[Note]:
+    return list_notes(root, limit=limit)
 
 
-def _wav_duration(path: Path) -> float | None:
-    try:
-        with wave.open(str(path), "rb") as handle:
-            rate = handle.getframerate()
-            frames = handle.getnframes()
-    except (wave.Error, EOFError, OSError):
-        return None
-    if not rate:
-        return None
-    return frames / float(rate)
+def source_label(note: Note) -> str:
+    return SOURCE_LABELS.get(note.source, note.source.title() or "Note")
 
 
-def scan_library(root: Path, limit: int = 300) -> list[LibraryItem]:
-    root = Path(root)
-    items: list[LibraryItem] = []
-    for folder in FOLDERS:
-        directory = root / folder
-        if not directory.is_dir():
-            continue
-        try:
-            entries = list(directory.iterdir())
-        except OSError:
-            continue
-        for path in entries:
-            if not path.is_file():
-                continue
-            kind = KIND_BY_SUFFIX.get(path.suffix.lower())
-            if kind is None:
-                continue
-            try:
-                stat = path.stat()
-            except OSError:
-                continue
-            items.append(
-                LibraryItem(
-                    kind=kind,
-                    path=path,
-                    modified=stat.st_mtime,
-                    size=stat.st_size,
-                    duration=_wav_duration(path) if kind == "Recording" else None,
-                )
-            )
-    items.sort(key=lambda item: item.modified, reverse=True)
-    return items[:limit]
+def detail(note: Note) -> str:
+    """Short right-hand column: duration for audio, word count otherwise."""
+    if note.duration:
+        minutes, seconds = divmod(int(note.duration), 60)
+        return f"{minutes}:{seconds:02d}"
+    words = len(note.transcript.split())
+    return f"{words} words" if words else "—"

@@ -64,6 +64,7 @@ def write_meta(
     channels: int = 1,
     sources: list[str] | None = None,
     first_sample_times: dict[str, float] | None = None,
+    kind: str = "recording",
 ) -> Path:
     """Record what is needed to describe a take after a crash.
 
@@ -76,6 +77,7 @@ def write_meta(
         "sample_rate": int(sample_rate),
         "channels": int(channels),
         "sources": list(sources or []),
+        "kind": kind,
         "first_sample_times": {
             str(name): float(value)
             for name, value in (first_sample_times or {}).items()
@@ -209,6 +211,10 @@ def find_unfinished(root: Path) -> list[UnfinishedTake]:
         return []
     for session in candidates:
         if not session.is_dir() or (session / FINISHED_NAME).exists():
+            continue
+        # A dictation take is deleted once its text is delivered and never
+        # becomes a note, so offering it for recovery would file it wrongly.
+        if read_meta(session).get("kind") == "dictation":
             continue
         audio = _has_audio(session)
         if audio is None:

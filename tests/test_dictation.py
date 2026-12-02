@@ -32,7 +32,7 @@ class FakeRecorder:
         self._fail_start = fail_start
         self._fail_stop = fail_stop
 
-    def start(self):
+    def start(self, directory=None, kind="recording"):
         if self._fail_start:
             raise RecorderError(self._fail_start)
         self.starts += 1
@@ -244,7 +244,7 @@ def test_carbon_failure_falls_back_to_pynput_when_trusted(monkeypatch):
         def __init__(self, mapping):
             started.append(mapping)
 
-        def start(self):
+        def start(self, directory=None, kind="recording"):
             pass
 
         def stop(self):
