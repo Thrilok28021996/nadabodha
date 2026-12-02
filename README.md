@@ -7,9 +7,10 @@ PySide6** — there is no Electron, no Node.js and no bundled browser runtime.
 ## Features
 
 - **Record** from the microphone (ffmpeg) or **import** an audio file.
-- **Transcribe** locally with Whisper [large-v3 turbo](https://huggingface.co/deepdml/faster-whisper-large-v3-turbo-ct2):
-  `faster-whisper` on the CPU for recordings and imports, and through MLX on the
-  Apple GPU for dictation, where the fixed per-call cost dominates.
+- **Transcribe** locally with Whisper
+  [large-v3 turbo](https://huggingface.co/deepdml/faster-whisper-large-v3-turbo-ct2),
+  through MLX on the Apple GPU for every job. `faster-whisper` on the CPU stays
+  as the fallback and as the beam-5 + VAD option.
 - **Dictate** system-wide with Option+Space: press once to start, again to
   finish. The text is appended to the transcript and pasted at the cursor.
 - **Summarize** through a local OpenAI-compatible server such as LM Studio.
@@ -147,10 +148,14 @@ fixed per-call cost dominates: measured on this machine (M4, macOS 27), a 6.4 s
 clip takes **1.1 s on the GPU vs 5.9 s on the CPU**. `scripts/bench_dictation.py`
 reproduces that.
 
-Recordings, imports and the watch folder deliberately stay on the CPU path.
-`mlx_whisper` implements neither beam search nor VAD, so sending meetings through
-it would change how they are decoded — a different algorithm, not just a
-different device. Meetings are also unaffected by the caching behaviour above.
+Recordings, imports and the watch folder use the GPU too. They used to stay on
+the CPU for its beam search and VAD, but that path measured **2–3× slower** for
+95% of the same words on a real recording, and the gap grows with length: a
+one-hour take decoded in 332 s through MLX versus an estimated 30+ minutes on the
+CPU (`scripts/bench_models.py`). The trade is real: `mlx_whisper` implements
+neither beam search nor VAD, and it sometimes drops the capitalisation the CPU
+path adds, so a faint or noisy recording can decode worse than it did on the CPU
+— that is what **Transcription engine → CPU only** is for.
 
 Note that the GPU decodes greedily where the CPU path uses beam-5, so dictated
 text can differ slightly (measured: identical on 1 of 5 real clips, differences

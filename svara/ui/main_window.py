@@ -60,12 +60,14 @@ def transcribe_options(origin: str, settings: Settings) -> dict:
     pinning the language) and timestamp-token decoding. Minutes-long recordings
     and imports keep timestamps because SRT/VTT export depends on them, and they
     keep auto-detection because they may not be English.
+
+    Everything runs on the Apple GPU. Meeting audio used to stay on the CPU path
+    for its beam search and VAD, but that path measured roughly 2-3x slower for
+    95% of the same words, and much slower again on hour-long takes
+    (``scripts/bench_models.py``). ``stt_backend=cpu`` restores it.
     """
     if origin != "dictation":
-        # Recordings and imports keep the CPU path. mlx_whisper implements
-        # neither beam search nor VAD, so routing them through the GPU would
-        # quietly change how meetings are decoded.
-        return {"allow_gpu": False}
+        return {"allow_gpu": True}
     options: dict = {"without_timestamps": True, "allow_gpu": True}
     language = (settings.dictation_language or "").strip()
     if language and language.lower() != "auto":

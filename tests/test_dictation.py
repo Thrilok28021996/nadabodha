@@ -168,17 +168,18 @@ def test_meetings_keep_timestamps_and_auto_detection():
     settings = Settings(dictation_language="en")
     options = transcribe_options("transcription", settings)
     # No language pin (may not be English) and no timestamp stripping (SRT
-    # export needs it) -- and above all, no GPU, because mlx_whisper has no beam
-    # search or VAD and would change how meetings are decoded.
+    # export needs it).
     assert "language" not in options
     assert "without_timestamps" not in options
-    assert options["allow_gpu"] is False
 
 
-def test_unknown_origin_keeps_the_cpu_decoding_path():
+def test_recordings_and_imports_use_the_apple_gpu():
+    """Meetings moved to MLX: the CPU beam-5 path measured 2.8x slower on a real
+    recording for 94.9% of the same words (scripts/bench_models.py)."""
     from svara.ui.main_window import transcribe_options
 
-    assert transcribe_options("anything-else", Settings())["allow_gpu"] is False
+    assert transcribe_options("transcription", Settings())["allow_gpu"] is True
+    assert transcribe_options("anything-else", Settings())["allow_gpu"] is True
 
 
 def test_settings_normalise_dictation_language():
@@ -302,7 +303,7 @@ def test_settings_change_rebuilds_the_transcriber_only_when_the_model_changes():
             app.processEvents()
 
 
-def test_cli_transcribe_uses_the_configured_backend_and_never_the_gpu(tmp_path, monkeypatch):
+def test_cli_transcribe_uses_the_configured_backend_on_the_gpu(tmp_path, monkeypatch):
     """A file on the command line is a meeting-like job, not dictation."""
     from svara import app as app_module
     from svara import transcriber as transcriber_module
@@ -328,4 +329,4 @@ def test_cli_transcribe_uses_the_configured_backend_and_never_the_gpu(tmp_path, 
 
     assert app_module.main(["--transcribe", str(audio)]) == 0
     assert calls["init"]["backend"] == "auto"
-    assert calls["transcribe"]["allow_gpu"] is False
+    assert calls["transcribe"]["allow_gpu"] is True

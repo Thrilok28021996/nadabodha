@@ -58,9 +58,10 @@ def main(argv: list[str] | None = None) -> int:
             cache_dir=settings.stt_cache_dir,
             backend=settings.stt_backend,
         )
-        # A file on the command line is a recording-like job, not dictation, so
-        # it keeps the CPU path's beam search and VAD.
-        print(transcriber.transcribe(Path(args.transcribe).expanduser(), allow_gpu=False))
+        # A file on the command line is a recording-like job, not dictation, so it
+        # keeps timestamps and auto-detection -- on whichever backend the
+        # settings select, like every other recording.
+        print(transcriber.transcribe(Path(args.transcribe).expanduser(), allow_gpu=True))
         return 0
     if args.accessibility_check:
         from .macos import accessibility_trusted, secure_input_enabled
