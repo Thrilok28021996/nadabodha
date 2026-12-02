@@ -210,6 +210,7 @@ class MainWindow(QMainWindow):
         self._toast: PasteToast | None = None
         self._banner: StatusBanner | None = None
         self._native_pill: NativePill | None = None
+        self._pill_ready_logged = False
         self._pill_logged = False
         self._accessibility_prompted = False
         self._started_at = 0.0
@@ -1067,12 +1068,15 @@ class MainWindow(QMainWindow):
             self._native_pill = NativePill()
             if not self._native_pill.available:
                 self.log.warn("banner", "Native pill unavailable; falling back to a Qt window")
-            elif not self._pill_logged:
-                self._pill_logged = True
-                self.log.info("banner", "Native pill ready", self._native_pill.diagnostics())
+            elif not self._pill_ready_logged:
+                self._pill_ready_logged = True
+                self.log.info("banner", "Native pill built", self._native_pill.diagnostics())
         if self._native_pill.available:
             self._native_pill.show_message(text, kind, timeout_ms)
             if not self._pill_logged:
+                # Logged after the first show, so the record carries visible and
+                # on_active_space as they are on screen -- the two fields that
+                # actually say whether the pill can be seen.
                 self._pill_logged = True
                 self.log.info("banner", "Native pill shown", self._native_pill.diagnostics())
             return
