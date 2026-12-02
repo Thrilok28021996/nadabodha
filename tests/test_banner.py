@@ -43,6 +43,7 @@ def test_error_uses_error_colour(app):
 
 
 def test_pinning_reports_why_it_did_not_apply(monkeypatch):
+    import svara.ui.banner as banner
     """A pill that never appears must be diagnosable from the log: the pin used
     to swallow every failure, so "no window yet", "no PyObjC" and "placed
     off-screen" all looked identical."""
@@ -53,6 +54,7 @@ def test_pinning_reports_why_it_did_not_apply(monkeypatch):
     report = banner.pin_window_to_every_space(widget)
     assert report["applied"] is False
     assert report["reason"], "a skipped pin must say why"
+    assert report["reason"].startswith("headless-platform"), "offscreen must be named, not guessed at"
     widget.close()
 
 
@@ -65,12 +67,28 @@ def test_pinning_is_a_no_op_off_cocoa(monkeypatch):
 
     monkeypatch.setattr(banner.QGuiApplication, "instance", staticmethod(lambda: FakeApp()))
     report = banner.pin_window_to_every_space(object())
-    assert report == {
-        "applied": False,
-        "reason": "not-cocoa",
-        "level": None,
-        "behaviour": None,
-        "on_active_space": None,
-        "visible": None,
-        "reordered": False,
-    }
+    assert report["applied"] is False
+    assert report["platform"] == "offscreen"
+    assert report["reason"] == "headless-platform (offscreen)"
+
+
+def test_a_non_headless_platform_is_still_attempted(monkeypatch):
+    import svara.ui.banner as banner
+    """Any real platform gets the PyObjC path; only headless ones are refused."""
+
+    class FakeApp:
+        def platformName(self):
+            return "cocoa"
+
+    monkeypatch.setattr(banner.QGuiApplication, "instance", staticmethod(lambda: FakeApp()))
+    report = banner.pin_window_to_every_space(object())
+    assert report["platform"] == "cocoa"
+    assert report["applied"] is False, "a plain object has no NSView to pin"
+    assert report["reason"].startswith("failed ("), report["reason"]
+
+
+def test_no_qapplication_is_reported_distinctly(monkeypatch):
+    import svara.ui.banner as banner
+    monkeypatch.setattr(banner.QGuiApplication, "instance", staticmethod(lambda: None))
+    report = banner.pin_window_to_every_space(object())
+    assert report["reason"] == "no-qapplication"

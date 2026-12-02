@@ -41,6 +41,7 @@ def pin_window_to_every_space(
     report: dict = {
         "applied": False,
         "reason": "",
+        "platform": None,
         "level": None,
         "behaviour": None,
         "on_active_space": None,
@@ -48,10 +49,18 @@ def pin_window_to_every_space(
         "reordered": False,
     }
     application = QGuiApplication.instance()
-    if application is None or application.platformName() != "cocoa":
-        # winId() is not an NSView on offscreen/minimal platforms; touching it
-        # through PyObjC segfaults.
-        report["reason"] = "not-cocoa"
+    if application is None:
+        report["reason"] = "no-qapplication"
+        return report
+    platform_name = application.platformName()
+    report["platform"] = platform_name
+    # Only the known headless platforms are refused: on those winId() is not an
+    # NSView and touching it through PyObjC segfaults. Requiring exactly "cocoa"
+    # was wrong -- it silently disabled pinning in a real app that reported
+    # something else, and a pill that cannot be pinned is the bug it was meant to
+    # prevent.
+    if platform_name in {"offscreen", "minimal", "minimalegl", "embedded", "vnc"}:
+        report["reason"] = f"headless-platform ({platform_name})"
         return report
     try:
         import objc
@@ -165,6 +174,10 @@ class StatusBanner(QWidget):
     # ------------------------------------------------------------------ api
     def show_message(self, text: str, kind: str = BUSY, timeout_ms: int = 0) -> None:
         """Show ``text``; a positive timeout hides the banner after that delay."""
+        if not self.isVisible():
+            # Log the first pin of each visible period: a second show in another
+            # Space is exactly the case that needs diagnosing.
+            self._pin_logged = False
         self._text.setText(text)
         color = _DOT_COLORS.get(kind, _DOT_COLORS[BUSY])
         self._dot.setStyleSheet(f"color: {color}; font-size: 11px;")
