@@ -22,7 +22,7 @@ import wave
 from pathlib import Path
 
 import numpy as np
-from PySide6.QtCore import QObject, QThread, QTimer, Signal
+from PySide6.QtCore import QCoreApplication, QObject, QThread, QTimer, Signal
 
 #: How much audio a partial decode looks at. Whisper's window is 30 s; keeping
 #: this shorter means a partial costs the same fixed ~1 s but stays current.
@@ -35,6 +35,13 @@ INTERVAL_MS = 700
 #: would double the wait on a short utterance -- the one case where the latency
 #: bar matters. A take long enough to want a preview is long enough to absorb it.
 PREVIEW_AFTER_SECONDS = 4.0
+#: RMS below which the recent audio counts as silence. A silent buffer is not
+#: free: Whisper falls back through every temperature when a window has no
+#: speech, and one preview then holds the MLX thread for 5-6 s (measured), which
+#: the final paste has to wait behind. Nothing to show, so do not decode.
+SILENCE_RMS = 0.003
+#: Only the tail is checked, because the question is "is the user speaking now".
+SILENCE_TAIL_SECONDS = 2.0
 #: Words shown in the pill. More than this does not fit and the user is looking
 #: at their own app, not at a paragraph.
 PREVIEW_WORDS = 12
@@ -48,6 +55,15 @@ def confirmed_prefix(previous: str, current: str) -> str:
     while agreed < min(len(old), len(new)) and old[agreed] == new[agreed]:
         agreed += 1
     return " ".join(new[:agreed])
+
+
+def is_silent(samples, sample_rate: int) -> bool:
+    """True when the tail of the buffer holds no audible signal."""
+    tail = samples[-int(sample_rate * SILENCE_TAIL_SECONDS) :]
+    if tail.size == 0:
+        return True
+    values = tail.astype(np.float32) / 32768.0
+    return float(np.sqrt((values * values).mean())) < SILENCE_RMS
 
 
 def preview(text: str, words: int = PREVIEW_WORDS) -> str:
@@ -104,7 +120,11 @@ class PartialStreamer(QObject):
         self._transcriber = None
         self._recorder = None
         self._options: dict = {}
-        self._worker: _PartialWorker | None = None
+        #: Decodes in flight. Deliberately a counter, not a reference to the
+        #: worker: a finished QThread is deleteLater()-ed, and touching the
+        #: surviving Python wrapper raises "Internal C++ object already deleted"
+        #: inside the timer slot, which silently kills the preview.
+        self._in_flight = 0
         self._previous = ""
         self._latest = ""
         self._started_at = 0.0
@@ -122,8 +142,12 @@ class PartialStreamer(QObject):
         self._transcriber = transcriber
         self._recorder = recorder
         self._options = dict(options or {})
+        # One temperature: a preview must not spend 6 s walking Whisper's
+        # fallback ladder on a window that turns out to be noise.
+        self._options["temperature"] = 0.0
         self._previous = ""
         self._latest = ""
+        self._in_flight = 0
         self._started_at = time.monotonic()
         self._timer.start()
 
@@ -135,24 +159,27 @@ class PartialStreamer(QObject):
 
     def wait_for_idle(self, timeout_ms: int = 5000) -> None:
         """Let an in-flight decode finish (used by tests and by shutdown)."""
-        worker, self._worker = self._worker, None
-        if worker is not None and worker.isRunning():
-            worker.wait(timeout_ms)
+        deadline = time.monotonic() + timeout_ms / 1000.0
+        while self._in_flight and time.monotonic() < deadline:
+            QCoreApplication.processEvents()
+            time.sleep(0.01)
 
     def _tick(self) -> None:
         if self._transcriber is None or self._recorder is None:
             return
         if time.monotonic() - self._started_at < PREVIEW_AFTER_SECONDS:
             return
-        if self._worker is not None and self._worker.isRunning():
+        if self._in_flight:
             return  # one decode at a time; never queue a stale preview
         samples = self._recent_samples()
         if samples.size < self._sample_rate // 2:
             return  # less than half a second of audio: nothing to decode yet
+        if is_silent(samples, self._sample_rate):
+            return  # a silent window costs 5-6 s to decode and yields nothing
         worker = _PartialWorker(self._transcriber, samples, self._options, self._sample_rate, self)
         worker.done.connect(self._on_text)
         worker.finished.connect(worker.deleteLater)
-        self._worker = worker
+        self._in_flight += 1
         worker.start()
 
     def _recent_samples(self) -> np.ndarray:
@@ -165,6 +192,7 @@ class PartialStreamer(QObject):
             return np.zeros(0, dtype=np.int16)
 
     def _on_text(self, text: str) -> None:
+        self._in_flight = max(0, self._in_flight - 1)
         if not text.strip():
             return
         self._latest = confirmed_prefix(self._previous, text.strip())

@@ -517,6 +517,7 @@ class Transcriber:
         audio: np.ndarray,
         language: str | None,
         without_timestamps: bool,
+        temperature: float | None = None,
     ) -> list[Segment]:
         try:
             import mlx_whisper
@@ -538,14 +539,19 @@ class Transcriber:
             # would deadlock the single-worker pool once a second caller arrives.
             with self._lock:
                 path = self._mlx_model_path()
+                options: dict = {
+                    "path_or_hf_repo": path,
+                    "language": language or None,
+                    "without_timestamps": without_timestamps,
+                    "verbose": None,
+                }
+                if temperature is not None:
+                    # A single temperature skips Whisper's fallback ladder. A
+                    # live preview does not need it: the batch pass after the
+                    # take is what has to be scrubbed for accuracy.
+                    options["temperature"] = temperature
                 try:
-                    return mlx_whisper.transcribe(
-                        audio,
-                        path_or_hf_repo=path,
-                        language=language or None,
-                        without_timestamps=without_timestamps,
-                        verbose=None,
-                    )
+                    return mlx_whisper.transcribe(audio, **options)
                 except Exception as error:  # noqa: BLE001 - surfaced to the UI verbatim
                     raise TranscriptionError(f"Transcription failed: {error}") from error
 
@@ -570,6 +576,7 @@ class Transcriber:
         language: str | None = None,
         without_timestamps: bool = False,
         allow_gpu: bool | None = None,
+        temperature: float | None = None,
     ) -> TranscriptionResult:
         """Transcribe ``path``.
 
@@ -609,7 +616,9 @@ class Transcriber:
                     audio = load_wav_float32(normalized)
             if self.plan(allow_gpu)[0]:
                 try:
-                    collected = self._transcribe_mlx(audio, language, without_timestamps)
+                    collected = self._transcribe_mlx(
+                        audio, language, without_timestamps, temperature
+                    )
                 except TranscriptionError as error:
                     if not _is_mlx_stream_affinity_error(error):
                         raise

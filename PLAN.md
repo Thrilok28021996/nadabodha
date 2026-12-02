@@ -232,3 +232,31 @@ removed. The Qt `StatusBanner` remains only as the fallback for a platform where
 the panel cannot be built, and for the paste toast, which is interactive and
 therefore still a Qt window — it cannot float over fullscreen, and is out of
 scope here.
+
+## Post-plan: the live preview never appeared
+
+Reported after Stage 4 merged, with two long takes in the log (`partials: true`,
+320 s and 14 s) and not one `First preview shown` record. Three bugs, each one
+hiding the next.
+
+1. **The timer died on its second tick.** A finished `QThread` is
+   `deleteLater()`-ed, but the streamer kept the Python wrapper and asked it
+   `isRunning()`. That raised `Internal C++ object (_PartialWorker) already
+   deleted` inside the QTimer slot, which a GUI app prints to a stderr nobody
+   reads. Only one decode ever ran, so `confirmed_prefix("", text)` was always
+   empty and nothing was ever shown. The streamer now tracks an in-flight
+   *counter*, never the worker object.
+   The unit tests missed it because `wait_for_idle()` cleared the reference and
+   production never did; there is now a regression test that lets the worker be
+   deleted the way production does.
+
+2. **A silent window cost 5-6 s.** With the first bug fixed, decodes still took
+   5-6 s on a silent buffer, because Whisper walks its whole temperature
+   fallback ladder when a window has no speech. That holds the one MLX thread the
+   final paste needs. Previews now check the RMS of the last two seconds and skip
+   silence, and pin `temperature=0.0` so the ladder cannot run: measured on a
+   real recording, 7.31 s -> **1.45 s** per preview decode.
+
+3. **`transcribe_result` had no way to pass a temperature.** Added as an
+   optional argument, used only by previews; the batch pass still runs the full
+   ladder, which is what needs scrubbing for accuracy.
