@@ -57,6 +57,7 @@ from .theme import stylesheet as theme_stylesheet
 from .banner import ERROR as BANNER_ERROR
 from .banner import SUCCESS as BANNER_SUCCESS
 from .banner import StatusBanner
+from .native_pill import NativePill
 from .toast import PasteToast
 from ..watch import WatchFolder
 
@@ -208,6 +209,8 @@ class MainWindow(QMainWindow):
         self._recording_hotkey: CarbonHotkey | None = None
         self._toast: PasteToast | None = None
         self._banner: StatusBanner | None = None
+        self._native_pill: NativePill | None = None
+        self._pill_logged = False
         self._accessibility_prompted = False
         self._started_at = 0.0
         self._saved_transcript = ""
@@ -1058,6 +1061,21 @@ class MainWindow(QMainWindow):
         return "No speech was detected in the recording."
 
     def _banner_message(self, text: str, kind: str = "busy", timeout_ms: int = 0) -> None:
+        if self._native_pill is None:
+            # Native NSPanel: the only window class macOS lets sit over another
+            # app's fullscreen Space. Built lazily so headless runs never touch it.
+            self._native_pill = NativePill()
+            if not self._native_pill.available:
+                self.log.warn("banner", "Native pill unavailable; falling back to a Qt window")
+            elif not self._pill_logged:
+                self._pill_logged = True
+                self.log.info("banner", "Native pill ready", self._native_pill.diagnostics())
+        if self._native_pill.available:
+            self._native_pill.show_message(text, kind, timeout_ms)
+            if not self._pill_logged:
+                self._pill_logged = True
+                self.log.info("banner", "Native pill shown", self._native_pill.diagnostics())
+            return
         if self._banner is None:
             self._banner = StatusBanner()
         self._banner.show_message(text, kind, timeout_ms)
@@ -1629,6 +1647,10 @@ class MainWindow(QMainWindow):
             if self._toast is not None:
                 self._toast.close()
                 self._toast = None
+            if self._native_pill is not None:
+                self._native_pill.close()
+            if self._banner is not None:
+                self._banner.close()
             for worker in (self._transcribe_worker, self._summary_worker, self._preload_worker):
                 if worker is None:
                     continue

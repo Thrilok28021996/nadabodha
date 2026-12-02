@@ -26,10 +26,11 @@ transcript and summary, with the audio beside it. Mic audio is streamed to disk
   into your app until the take ends. It starts after four seconds of speech —
   a preview decode holds the GPU thread, and one in flight when you stop adds
   ~0.9 s to the paste. `Settings → Show live text while dictating` turns it off.
-- The pill floats over other apps, including a fullscreen one. Re-ordering gets
-  it into the active Space on a normal desktop; over a fullscreen app macOS will
-  not let another app's window join the Space at all, so Svara takes activation
-  for ~350 ms, orders the pill, and hands focus back to whatever was in front.
+- The dictation pill is a native `NSPanel`, not a Qt window. Only that window
+  class can appear over another app's fullscreen Space — a Qt window cannot, at
+  any level, which is why the pill used to be visible on the desktop and absent
+  in fullscreen. It is non-activating and ignores the mouse, so it never takes
+  focus from the app being dictated into.
 - Dictation feedback: a short chime when the transcript is ready, a
   Notification Center banner when the text is only on the clipboard, and a
   “ready to paste” card next to the cursor.

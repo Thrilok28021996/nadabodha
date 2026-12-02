@@ -65,7 +65,7 @@ def pin_window_to_every_space(
     try:
         import objc
         from AppKit import (
-            NSScreenSaverWindowLevel,
+            NSStatusWindowLevel,
             NSWindowCollectionBehaviorCanJoinAllSpaces,
             NSWindowCollectionBehaviorFullScreenAuxiliary,
             NSWindowCollectionBehaviorIgnoresCycle,
@@ -97,10 +97,7 @@ def pin_window_to_every_space(
             window.orderOut_(None)
             report["reordered"] = True
         window.setCollectionBehavior_(behaviour)
-        # Above the status level: another app's fullscreen window sits in its own
-        # Space and only an overlay ordered higher reliably appears over it. This
-        # is the level HUD/overlay apps use for exactly this.
-        window.setLevel_(NSScreenSaverWindowLevel)
+        window.setLevel_(NSStatusWindowLevel)
         window.setHidesOnDeactivate_(False)
         window.setCanHide_(False)
         if order_front:
@@ -179,7 +176,6 @@ class StatusBanner(QWidget):
             # Log the first pin of each visible period: a second show in another
             # Space is exactly the case that needs diagnosing.
             self._pin_logged = False
-            self._activated_for_space = False
         self._text.setText(text)
         color = _DOT_COLORS.get(kind, _DOT_COLORS[BUSY])
         self._dot.setStyleSheet(f"color: {color}; font-size: 11px;")
@@ -199,45 +195,11 @@ class StatusBanner(QWidget):
         self.raise_()
         # Re-assert, then order above whatever app currently owns the screen.
         report = self._pin_to_every_space(order_front=True, reorder=True)
-        if report.get("on_active_space") is False and not self._activated_for_space:
-            # macOS will not let another app's window join a fullscreen Space,
-            # whatever the collection behaviour says -- it reports the window as
-            # not on the active Space and the pill stays invisible. The one
-            # thing that does work is ordering it while our own app is active,
-            # so briefly take activation and hand it straight back.
-            self._activated_for_space = True
-            report = self._activate_then_pin(report)
+        # A Qt window cannot join another app's fullscreen Space -- the class is
+        # wrong for it, whatever the level and behaviour say. The dictation pill
+        # is a native NSPanel instead (ui/native_pill.py); this path remains for
+        # the paste toast, which is interactive and stays a Qt window.
         self._log_pin(report)
-
-    def _activate_then_pin(self, report: dict) -> dict:
-        """Take activation long enough to place the pill, then hand it back.
-
-        Called only when macOS says the window is not on the active Space, which
-        is the fullscreen case. The previously frontmost app is reactivated a
-        moment later so dictated text still lands where the caret is.
-        """
-        try:
-            from AppKit import NSApplicationActivateIgnoringOtherApps, NSRunningApplication, NSWorkspace
-        except Exception:  # noqa: BLE001 - PyObjC missing; nothing to do
-            report["reason"] = "no-pyobjc-for-activation"
-            return report
-        try:
-            previous = NSWorkspace.sharedWorkspace().frontmostApplication()
-            current = NSRunningApplication.currentApplication()
-            if previous is not None and previous.processIdentifier() == current.processIdentifier():
-                return report  # Svara is already frontmost: nothing to join
-            current.activateWithOptions_(NSApplicationActivateIgnoringOtherApps)
-            pinned = self._pin_to_every_space(order_front=True, reorder=True)
-            pinned["activated"] = True
-            if previous is not None:
-                QTimer.singleShot(
-                    350,
-                    lambda: previous.activateWithOptions_(NSApplicationActivateIgnoringOtherApps),
-                )
-            return pinned
-        except Exception as error:  # noqa: BLE001 - cosmetic; never break dictation
-            report["reason"] = f"activation-failed ({error})"
-            return report
 
     def _log_pin(self, report: dict) -> None:
         """Record the first pin of this banner, so a pill that never appears can
