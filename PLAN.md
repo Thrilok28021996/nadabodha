@@ -33,8 +33,9 @@ with nothing visible in between.
 
 1. **English only.** No Indic, no multilingual requirement.
 2. **Final paste <= 1.0 s after stop**; first partial text <= 700 ms.
-3. **Dictation keeps no audio.** Text only, appended to one `dictation.md`
-   per day.
+3. **Dictation keeps no audio.** The take is written to `staging/` while it
+   records (so a crash is still recoverable) and deleted the moment its text is
+   delivered. Nothing is retained afterwards, however long the take was.
 4. **Meetings keep audio**, on disk, streamed during capture.
 5. **No speaker labels**, no diarization, no meeting auto-detection.
    Recording starts from ⌘⇧R or the button, as today.
@@ -54,13 +55,17 @@ with nothing visible in between.
 ```
 <output_dir>/
   2026-12-01/
-    dictation.md                 text only, appended all day
+    dictation.md                 "# 2026-12-01" then "## 17:03" per take
     meeting-17-03.md             frontmatter + ## Transcript + ## Summary
     meeting-17-03.wav            kept
   imported/
     2026-12-01-customer-call.md
     2026-12-01-customer-call.wav  copy of the dropped-in file
 ```
+
+`dictation.md` is a log: the day's date as its heading, then one `## HH:MM`
+heading per take with that take's text. Dictation writes no segments, so no
+SRT/VTT exists for it — segments belong to meetings.
 
 A note is identified by filename stem: `meeting-17-03.md` and
 `meeting-17-03.wav` are the same note. Frontmatter carries title, date,
@@ -93,11 +98,15 @@ Branch: `agent/record-alignment-durability-1201a`
 2. `svara/library.py` + `svara/ui/library_dialog.py`: rewrite. One row per
    note (date, title, source), actions Open / Re-transcribe / Reveal / Delete.
 3. `main_window.py`: autosave and summary writes target the note file.
-   `recordings/`, `transcripts/`, `summaries/` stop being written.
+   `recordings/`, `transcripts/`, `summaries/` stop being written. Dictation
+   stops going through the recording-save path entirely: it appends to the
+   day's `dictation.md` under a `## HH:MM` heading and discards its staging
+   audio once the text has been delivered.
 
 **Acceptance:** a recording produces `meeting-HH-MM.{md,wav}` with the summary
-appended into the same file; the Library lists notes and its actions work; no
-code path still writes the old layout.
+appended into the same file; a dictation take appends under a `## HH:MM`
+heading and leaves no audio behind; the Library lists notes and its actions
+work; no code path still writes the old layout.
 
 ## Stage 3 - model bake-off and adoption
 
@@ -131,8 +140,8 @@ the paste path.
 
 Speaker labels and diarization, meeting auto-detection, summariser rewrite
 (the template is already user-editable in Settings), Indic/multilingual
-support, migrating existing files, SRT/VTT redesign (export keeps working),
-cloud, signing/notarisation.
+support, migrating existing files, SRT/VTT redesign (export keeps working for
+meetings; dictation has no segments to export), cloud, signing/notarisation.
 
 ## Risks
 
