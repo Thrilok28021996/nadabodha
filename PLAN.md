@@ -203,3 +203,32 @@ meetings; dictation has no segments to export), cloud, signing/notarisation.
 - **CC-BY-4.0 attribution** is required if the build ever leaves this machine.
 - **Recovery can mis-file a take** dated by its capture time rather than the
   day it was recovered. Notes carry the capture date for that reason.
+
+## Post-plan: the pill could not float over a fullscreen app
+
+Reported after all four stages merged, and it survived three attempts because both
+were treatments of the symptom:
+
+1. Re-order the window into the active Space. Fixed Spaces on a normal desktop,
+   not fullscreen: the log showed `applied: true, on_active_space: false`.
+2. Raise the window level from 25 to 1000 and borrow activation for 350 ms so the
+   pill could be ordered while Svara was frontmost. It worked, and it cost the
+   user keyboard focus during dictation.
+
+The actual cause is the window class. A fullscreen app owns its Space, and
+**only `NSPanel` participates in it**; a Qt window cannot, whatever its level or
+collection behaviour. (`cjpais/Handy#361` reached the same conclusion for the
+same bug and fixed it the same way.) The pill is now `svara/ui/native_pill.py`:
+an `NSPanel` at `NSStatusWindowLevel` with `canJoinAllSpaces |
+fullScreenAuxiliary | stationary | ignoresCycle`, non-activating, mouse-ignoring,
+layer-backed card with two `NSTextField`s. Verified by construction on this
+machine: `class: NSPanel, level: 25, behaviour: 337, on_active_space: true,
+visible: true, isKeyWindow: false`. The screenshot could not be taken because
+this shell has no Screen Recording permission, so whether it *looks* right is
+still a human check.
+
+The activation borrow, the level-1000 change and the fake `reorder` rationale are
+removed. The Qt `StatusBanner` remains only as the fallback for a platform where
+the panel cannot be built, and for the paste toast, which is interactive and
+therefore still a Qt window — it cannot float over fullscreen, and is out of
+scope here.

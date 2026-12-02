@@ -31,6 +31,7 @@ from ..dictation import DictationController
 from ..hotkey import CarbonHotkey
 from ..logging_setup import AppLogger
 from ..macos import accessibility_trusted, display_hotkey, open_accessibility_settings, request_accessibility
+from ..partials import PartialStreamer
 from ..notes import (
     Note,
     NoteError,
@@ -56,6 +57,7 @@ from .theme import stylesheet as theme_stylesheet
 from .banner import ERROR as BANNER_ERROR
 from .banner import SUCCESS as BANNER_SUCCESS
 from .banner import StatusBanner
+from .native_pill import NativePill
 from .toast import PasteToast
 from ..watch import WatchFolder
 
@@ -207,6 +209,8 @@ class MainWindow(QMainWindow):
         self._recording_hotkey: CarbonHotkey | None = None
         self._toast: PasteToast | None = None
         self._banner: StatusBanner | None = None
+        self._native_pill: NativePill | None = None
+        self._pill_logged = False
         self._accessibility_prompted = False
         self._started_at = 0.0
         self._saved_transcript = ""
@@ -216,6 +220,7 @@ class MainWindow(QMainWindow):
         self._record_sources: list[str] = []
         self._capture_session: Path | None = None
         self._current_note: Note | None = None
+        self._partial_logged = False
         self._dictation_audio: Path | None = None
 
         self._timer = QTimer(self)
@@ -236,6 +241,9 @@ class MainWindow(QMainWindow):
         self.dictation.finished.connect(self._on_dictation_finished)
         self.dictation.failed.connect(self._on_dictation_failed)
         self.dictation.listening_changed.connect(self._on_dictation_listening_changed)
+
+        self.partials = PartialStreamer(SAMPLE_RATE, self)
+        self.partials.text_changed.connect(self._on_partial_text)
 
         self.watch = WatchFolder(self)
         self.watch.file_ready.connect(self._on_watch_file)
@@ -910,11 +918,19 @@ class MainWindow(QMainWindow):
         self._started_at = time.monotonic()
         self._timer.start()
         self.dictate_button.setText("Stop dictation")
-        self.log.info("dictation", "Dictation started")
+        self._partial_logged = False
+        if self.settings.dictation_partials:
+            self.partials.start(
+                self._transcriber(), self.recorder, transcribe_options("dictation", self.settings)
+            )
+        self.log.info("dictation", "Dictation started", {"partials": self.partials.running})
         self._set_idle_status("Dictating…", kind="recording")
         self._update_buttons()
 
     def _on_dictation_finished(self, recorded: str) -> None:
+        # Stop the preview first: its decode holds the one MLX thread, and the
+        # final pass must not queue behind a stale one.
+        self.partials.stop()
         self.log.info("dictation", "Dictation finished", {"recording": recorded})
         self.dictate_button.setText("Dictate")
         self._timer.stop()
@@ -924,6 +940,7 @@ class MainWindow(QMainWindow):
         self._handle_completed_recording(Path(recorded), origin="dictation")
 
     def _on_dictation_failed(self, message: str) -> None:
+        self.partials.stop()
         self.dictate_button.setText("Dictate")
         self._timer.stop()
         self.elapsed_label.setText("00:00")
@@ -998,6 +1015,18 @@ class MainWindow(QMainWindow):
         self._dictation_feedback(text, copied=(result != FAILED), failed=(result == FAILED))
         self._show_paste_toast(text, result)
 
+    def _on_partial_text(self, text: str) -> None:
+        """Live preview while speaking. Pill only: nothing is typed yet."""
+        if not self.dictation.dictating:
+            return
+        if not self._partial_logged:
+            # One record per take: the difference between "previews are off",
+            # "no decode finished" and "the pill is not visible" is otherwise
+            # impossible to tell from outside.
+            self._partial_logged = True
+            self.log.info("dictation", "First preview shown", {"chars": len(text)})
+        self._banner_message(f"Listening… {text}", timeout_ms=0)
+
     def _write_note_transcript(self, text: str) -> Path | None:
         note = self._current_note
         if note is None:
@@ -1032,6 +1061,21 @@ class MainWindow(QMainWindow):
         return "No speech was detected in the recording."
 
     def _banner_message(self, text: str, kind: str = "busy", timeout_ms: int = 0) -> None:
+        if self._native_pill is None:
+            # Native NSPanel: the only window class macOS lets sit over another
+            # app's fullscreen Space. Built lazily so headless runs never touch it.
+            self._native_pill = NativePill()
+            if not self._native_pill.available:
+                self.log.warn("banner", "Native pill unavailable; falling back to a Qt window")
+            elif not self._pill_logged:
+                self._pill_logged = True
+                self.log.info("banner", "Native pill ready", self._native_pill.diagnostics())
+        if self._native_pill.available:
+            self._native_pill.show_message(text, kind, timeout_ms)
+            if not self._pill_logged:
+                self._pill_logged = True
+                self.log.info("banner", "Native pill shown", self._native_pill.diagnostics())
+            return
         if self._banner is None:
             self._banner = StatusBanner()
         self._banner.show_message(text, kind, timeout_ms)
@@ -1585,6 +1629,7 @@ class MainWindow(QMainWindow):
             event.ignore()
             return
         try:
+            self.partials.stop()
             if self.dictation.dictating:
                 self.dictation.cancel()
             if self.recorder.is_recording:
@@ -1602,6 +1647,10 @@ class MainWindow(QMainWindow):
             if self._toast is not None:
                 self._toast.close()
                 self._toast = None
+            if self._native_pill is not None:
+                self._native_pill.close()
+            if self._banner is not None:
+                self._banner.close()
             for worker in (self._transcribe_worker, self._summary_worker, self._preload_worker):
                 if worker is None:
                     continue

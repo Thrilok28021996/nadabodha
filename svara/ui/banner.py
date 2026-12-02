@@ -21,7 +21,9 @@ ERROR = "error"
 _DOT_COLORS = {BUSY: "#cba6f7", SUCCESS: "#a6e3a1", ERROR: "#f38ba8"}
 
 
-def pin_window_to_every_space(widget: QWidget, *, order_front: bool = False) -> None:
+def pin_window_to_every_space(
+    widget: QWidget, *, order_front: bool = False, reorder: bool = False
+) -> dict:
     """Order a macOS window above other apps, on every Space and fullscreen.
 
     A plain Qt.Tool window is ordered on Svara's own Space, so a maximised or
@@ -36,11 +38,30 @@ def pin_window_to_every_space(widget: QWidget, *, order_front: bool = False) -> 
     app's own ordering rules and will not put a window over another app's
     fullscreen Space.
     """
+    report: dict = {
+        "applied": False,
+        "reason": "",
+        "platform": None,
+        "level": None,
+        "behaviour": None,
+        "on_active_space": None,
+        "visible": None,
+        "reordered": False,
+    }
     application = QGuiApplication.instance()
-    if application is None or application.platformName() != "cocoa":
-        # winId() is not an NSView on offscreen/minimal platforms; touching it
-        # through PyObjC segfaults.
-        return
+    if application is None:
+        report["reason"] = "no-qapplication"
+        return report
+    platform_name = application.platformName()
+    report["platform"] = platform_name
+    # Only the known headless platforms are refused: on those winId() is not an
+    # NSView and touching it through PyObjC segfaults. Requiring exactly "cocoa"
+    # was wrong -- it silently disabled pinning in a real app that reported
+    # something else, and a pill that cannot be pinned is the bug it was meant to
+    # prevent.
+    if platform_name in {"offscreen", "minimal", "minimalegl", "embedded", "vnc"}:
+        report["reason"] = f"headless-platform ({platform_name})"
+        return report
     try:
         import objc
         from AppKit import (
@@ -50,27 +71,48 @@ def pin_window_to_every_space(widget: QWidget, *, order_front: bool = False) -> 
             NSWindowCollectionBehaviorIgnoresCycle,
             NSWindowCollectionBehaviorStationary,
         )
-    except Exception:  # noqa: BLE001 - non-macOS or PyObjC missing
-        return
+    except Exception as error:  # noqa: BLE001 - non-macOS or PyObjC missing
+        report["reason"] = f"pyobjc-unavailable ({error})"
+        return report
     try:
         view = objc.objc_object(c_void_p=int(widget.winId()))
         window = view.window()
         if window is None:
-            return
+            # winId() made an NSView but no NSWindow yet; the caller is showing
+            # the widget for the first time and must pin again afterwards.
+            report["reason"] = "no-nswindow"
+            return report
         behaviour = (
             NSWindowCollectionBehaviorCanJoinAllSpaces
             | NSWindowCollectionBehaviorFullScreenAuxiliary
             | NSWindowCollectionBehaviorStationary
             | NSWindowCollectionBehaviorIgnoresCycle
         )
+        if reorder and window.isVisible():
+            # A window already ordered into one Space does not move when its
+            # collection behaviour is set: taking it out and ordering it again is
+            # what puts it in the Space that is active now (e.g. another app's
+            # fullscreen Space). The banner is one reused window, so without this
+            # it appears on the desktop and vanishes in fullscreen.
+            window.orderOut_(None)
+            report["reordered"] = True
         window.setCollectionBehavior_(behaviour)
         window.setLevel_(NSStatusWindowLevel)
         window.setHidesOnDeactivate_(False)
         window.setCanHide_(False)
         if order_front:
             window.orderFrontRegardless()
-    except Exception:  # noqa: BLE001 - cosmetic; never break dictation
-        return
+    except Exception as error:  # noqa: BLE001 - cosmetic; never break dictation
+        report["reason"] = f"failed ({error})"
+        return report
+    report.update(
+        applied=True,
+        level=int(window.level()),
+        behaviour=int(window.collectionBehavior()),
+        on_active_space=bool(window.isOnActiveSpace()),
+        visible=bool(window.isVisible()),
+    )
+    return report
 
 
 class StatusBanner(QWidget):
@@ -121,6 +163,8 @@ class StatusBanner(QWidget):
         self._pulse = QTimer(self)
         self._pulse.setInterval(420)
         self._pulse.timeout.connect(self._tick)
+        self._pin_logged = False
+        self._activated_for_space = False
         self._hide_timer = QTimer(self)
         self._hide_timer.setSingleShot(True)
         self._hide_timer.timeout.connect(self.hide)
@@ -128,6 +172,10 @@ class StatusBanner(QWidget):
     # ------------------------------------------------------------------ api
     def show_message(self, text: str, kind: str = BUSY, timeout_ms: int = 0) -> None:
         """Show ``text``; a positive timeout hides the banner after that delay."""
+        if not self.isVisible():
+            # Log the first pin of each visible period: a second show in another
+            # Space is exactly the case that needs diagnosing.
+            self._pin_logged = False
         self._text.setText(text)
         color = _DOT_COLORS.get(kind, _DOT_COLORS[BUSY])
         self._dot.setStyleSheet(f"color: {color}; font-size: 11px;")
@@ -146,11 +194,33 @@ class StatusBanner(QWidget):
         self.show()
         self.raise_()
         # Re-assert, then order above whatever app currently owns the screen.
-        self._pin_to_every_space(order_front=True)
+        report = self._pin_to_every_space(order_front=True, reorder=True)
+        # A Qt window cannot join another app's fullscreen Space -- the class is
+        # wrong for it, whatever the level and behaviour say. The dictation pill
+        # is a native NSPanel instead (ui/native_pill.py); this path remains for
+        # the paste toast, which is interactive and stays a Qt window.
+        self._log_pin(report)
 
-    def _pin_to_every_space(self, *, order_front: bool = False) -> None:
+    def _log_pin(self, report: dict) -> None:
+        """Record the first pin of this banner, so a pill that never appears can
+        be told apart from one placed off-screen or ordered underneath."""
+        if self._pin_logged:
+            return
+        self._pin_logged = True
+        try:
+            from ..logging_setup import get_logger
+
+            logger = get_logger()
+        except Exception:  # noqa: BLE001 - logging must never break the pill
+            return
+        if report.get("applied"):
+            logger.info("banner", "Pinned pill above every space", report)
+        else:
+            logger.warn("banner", "Could not pin the pill to every space", report)
+
+    def _pin_to_every_space(self, *, order_front: bool = False, reorder: bool = False) -> dict:
         """Make the banner float over other apps, their windows and their spaces."""
-        pin_window_to_every_space(self, order_front=order_front)
+        return pin_window_to_every_space(self, order_front=order_front, reorder=reorder)
 
     def _tick(self) -> None:
         self._dot.setText("○" if self._dot.text() == "●" else "●")

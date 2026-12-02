@@ -12,6 +12,7 @@ audio.
 
 from __future__ import annotations
 
+import collections
 import queue
 import shutil
 import tempfile
@@ -93,6 +94,12 @@ class Recorder:
         self._write_error = ""
         self._samples = 0
         self._sumsq = 0.0
+        #: Recent PCM, so a live preview can decode what was just said without
+        #: re-reading the file being written to.
+        self._recent: collections.deque = collections.deque()
+        self._recent_samples = 0
+        self._recent_limit = int(30 * sample_rate)
+        self._recent_lock = threading.Lock()
         self._output: Path | None = None
         self._started_at: float | None = None
         self._default_root: Path | None = None
@@ -141,6 +148,9 @@ class Recorder:
         self._write_error = ""
         self._samples = 0
         self._sumsq = 0.0
+        with self._recent_lock:
+            self._recent.clear()
+            self._recent_samples = 0
         self._queue = queue.Queue()
         self.first_sample_time = None
         try:
@@ -216,6 +226,16 @@ class Recorder:
             raise RecorderError(f"Could not write the recording: {error}{detail}") from error
         return output
 
+    def recent_audio(self, seconds: float = 15.0) -> np.ndarray:
+        """The most recent ``seconds`` of captured audio, for a live preview."""
+        wanted = max(0, int(seconds * self._sample_rate))
+        with self._recent_lock:
+            blocks = list(self._recent)
+        if not blocks:
+            return np.zeros(0, dtype=np.int16)
+        samples = np.concatenate(blocks)
+        return samples[-wanted:] if wanted and samples.size > wanted else samples
+
     def cancel(self) -> None:
         stream, self._stream = self._stream, None
         self._started_at = None
@@ -244,9 +264,15 @@ class Recorder:
                 self._write_error = str(error)
                 continue
             if block.size:
-                values = block.reshape(-1).astype(np.float64) / 32768.0
+                flat = block.reshape(-1)
+                values = flat.astype(np.float64) / 32768.0
                 self._samples += int(values.size)
                 self._sumsq += float(values @ values)
+                with self._recent_lock:
+                    self._recent.append(flat.copy())
+                    self._recent_samples += int(flat.size)
+                    while self._recent_samples > self._recent_limit and self._recent:
+                        self._recent_samples -= int(self._recent.popleft().size)
         if handle is not None:
             try:
                 handle.flush()
