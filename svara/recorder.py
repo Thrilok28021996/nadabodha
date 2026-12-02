@@ -12,15 +12,17 @@ audio.
 
 from __future__ import annotations
 
+import queue
 import shutil
 import tempfile
 import threading
 import time
-import wave
 from datetime import datetime, timezone
 from pathlib import Path
 
 import numpy as np
+
+from . import capture
 
 MICROPHONE_DENIED_MESSAGE = (
     "Microphone access denied. Allow it in System Settings > Privacy & Security > "
@@ -69,19 +71,31 @@ def _permission_message(detail: str) -> str:
 
 
 class Recorder:
-    """Captures one take and writes it as a 16 kHz mono WAV."""
+    """Captures one take, streaming it to disk as a 16 kHz mono WAV.
+
+    Samples reach disk while the take is still running, so a crash leaves
+    recoverable audio instead of losing everything held in memory. Capture is
+    written as raw PCM and wrapped into a WAV on stop: raw bytes are valid the
+    moment they land, a half-written WAV header is not.
+    """
 
     def __init__(self, sample_rate: int = SAMPLE_RATE, channels: int = CHANNELS, input_device: str = "") -> None:
         self._sample_rate = sample_rate
         self._channels = channels
         self._input_device = (input_device or "").strip()
         self._stream = None
-        self._frames: list[np.ndarray] = []
         self._status = ""
-        self._lock = threading.Lock()
-        self._temp_dir: Path | None = None
+        self._session: Path | None = None
+        self._raw_path: Path | None = None
+        self._raw_file = None
+        self._queue: queue.Queue = queue.Queue()
+        self._writer: threading.Thread | None = None
+        self._write_error = ""
+        self._samples = 0
+        self._sumsq = 0.0
         self._output: Path | None = None
         self._started_at: float | None = None
+        self.first_sample_time: float | None = None
         self.last_rms = 0.0
 
     # -- state -------------------------------------------------------------
@@ -101,61 +115,99 @@ class Recorder:
 
     # -- capture -----------------------------------------------------------
 
-    def start(self) -> Path:
+    def start(self, directory: Path | None = None) -> Path:
         if self._stream is not None:
             raise RecorderError("Recording already in progress")
-        self._temp_dir = Path(tempfile.mkdtemp(prefix="svara-"))
-        self._output = self._temp_dir / f"recording-{int(time.time() * 1000)}.wav"
-        self._frames = []
+        if directory is not None:
+            session = Path(directory)
+            try:
+                session.mkdir(parents=True, exist_ok=True)
+            except OSError as error:
+                raise RecorderError(f"Could not create a capture session: {error}") from error
+        else:
+            try:
+                session = capture.new_session(Path(tempfile.gettempdir()))
+            except OSError as error:
+                raise RecorderError(f"Could not create a capture session: {error}") from error
+        self._session = session
+        self._output = session / f"recording-{int(time.time() * 1000)}.wav"
+        self._raw_path = session / capture.RAW_NAME
         self._status = ""
+        self._write_error = ""
+        self._samples = 0
+        self._sumsq = 0.0
+        self._queue = queue.Queue()
+        self.first_sample_time = None
         try:
-            free = shutil.disk_usage(self._temp_dir).free
+            free = shutil.disk_usage(session).free
         except OSError:
             free = 0
         if free and free < MIN_FREE_BYTES:
-            self._cleanup_temp_dir()
+            self._cleanup_session()
             raise RecorderError(
                 f"Not enough free disk space to record: {free / 1e6:.0f} MB available, need 200 MB."
             )
+        try:
+            self._raw_file = self._raw_path.open("wb")
+        except OSError as error:
+            self._cleanup_session()
+            raise RecorderError(f"Could not open the recording file: {error}") from error
+        self._writer = threading.Thread(target=self._drain, name="svara-capture", daemon=True)
+        self._writer.start()
 
         def callback(indata, _frames, _time_info, status) -> None:  # noqa: ANN001 - PortAudio API
             if status:
                 self._status = str(status)
-            with self._lock:
-                self._frames.append(indata.copy())
+            if self.first_sample_time is None:
+                self.first_sample_time = capture.now()
+            # Never touch the disk from the audio callback: queue the block and
+            # let the writer thread stream it, so a slow write cannot cause an
+            # input overrun.
+            self._queue.put(indata.copy())
 
         try:
             self._stream = _open_stream(self._sample_rate, self._channels, callback, self._input_device)
         except RecorderError:
-            self._cleanup_temp_dir()
+            self._abandon_capture()
             raise
         except Exception as error:  # noqa: BLE001 - PortAudio raises its own error type
-            self._cleanup_temp_dir()
+            self._abandon_capture()
             raise RecorderError(_permission_message(str(error))) from error
 
         self._started_at = time.monotonic()
+        try:
+            capture.write_meta(
+                session,
+                started_at=datetime.now(timezone.utc),
+                sample_rate=self._sample_rate,
+                channels=self._channels,
+                sources=["microphone"],
+            )
+        except OSError:
+            # Metadata is only needed to describe a recovered take; losing it
+            # must not fail a recording that is otherwise running fine.
+            pass
         return self._output
 
     def stop(self) -> Path:
         stream, self._stream = self._stream, None
         output = self._output
-        if stream is None or output is None:
+        raw = self._raw_path
+        if stream is None or output is None or raw is None:
             raise RecorderError("Not recording")
         self._close_stream(stream)
         self._started_at = None
-
-        with self._lock:
-            frames = self._frames
-            self._frames = []
-        if not frames:
+        self._finish_writer()
+        if self._samples == 0:
             detail = f" ({self._status})" if self._status else ""
+            self._cleanup_session()
             raise RecorderError(f"Recording failed: no audio was captured{detail}")
-        samples = np.concatenate(frames, axis=0)
-        if samples.size == 0:
-            raise RecorderError("Recording failed: no audio was captured")
-        floats = samples.astype(np.float32) / 32768.0
-        self.last_rms = float(np.sqrt((floats.astype(np.float64) ** 2).mean()))
-        self._write_wav(output, samples)
+        self.last_rms = float(np.sqrt(self._sumsq / self._samples))
+        try:
+            capture.finalize_raw(raw, output, self._sample_rate, self._channels)
+        except (OSError, ValueError) as error:
+            detail = f" ({self._write_error})" if self._write_error else ""
+            raise RecorderError(f"Could not write the recording: {error}{detail}") from error
         return output
 
     def cancel(self) -> None:
@@ -163,10 +215,60 @@ class Recorder:
         self._started_at = None
         if stream is not None:
             self._close_stream(stream)
-        with self._lock:
-            self._frames = []
-        self._cleanup_temp_dir()
+        self._abandon_capture()
         self._output = None
+
+    # -- streaming ---------------------------------------------------------
+
+    def _drain(self) -> None:
+        """Write queued blocks to disk and accumulate the RMS as they arrive."""
+        handle = self._raw_file
+        while True:
+            block = self._queue.get()
+            if block is None:
+                break
+            if handle is None:
+                continue
+            try:
+                handle.write(np.ascontiguousarray(block, dtype=np.int16).tobytes())
+                # Flush per block: the whole point is that the audio is on disk
+                # while the take is still running, not in a buffer at crash time.
+                handle.flush()
+            except (OSError, ValueError) as error:
+                self._write_error = str(error)
+                continue
+            if block.size:
+                values = block.reshape(-1).astype(np.float64) / 32768.0
+                self._samples += int(values.size)
+                self._sumsq += float(values @ values)
+        if handle is not None:
+            try:
+                handle.flush()
+            except OSError:
+                pass
+
+    def _finish_writer(self) -> None:
+        writer, self._writer = self._writer, None
+        if writer is not None:
+            self._queue.put(None)
+            writer.join(timeout=10)
+        handle, self._raw_file = self._raw_file, None
+        if handle is not None:
+            try:
+                handle.flush()
+                handle.close()
+            except OSError:
+                pass
+
+    def _abandon_capture(self) -> None:
+        self._finish_writer()
+        self._cleanup_session()
+
+    def _cleanup_session(self) -> None:
+        session, self._session = self._session, None
+        self._raw_path = None
+        if session is not None and session.exists():
+            shutil.rmtree(session, ignore_errors=True)
 
     # -- internals ---------------------------------------------------------
 
@@ -181,30 +283,12 @@ class Recorder:
         except Exception:  # noqa: BLE001 - already closed
             pass
 
-    def _write_wav(self, path: Path, samples: np.ndarray) -> None:
-        data = np.ascontiguousarray(samples, dtype=np.int16).tobytes()
-        try:
-            with wave.open(str(path), "wb") as handle:
-                handle.setnchannels(self._channels)
-                handle.setsampwidth(2)
-                handle.setframerate(self._sample_rate)
-                handle.writeframes(data)
-        except OSError as error:
-            raise RecorderError(f"Could not write the recording: {error}") from error
-        if path.stat().st_size <= 44:
-            raise RecorderError("Recording failed: the audio file is empty")
-
-    def _cleanup_temp_dir(self) -> None:
-        if self._temp_dir is not None and self._temp_dir.exists():
-            shutil.rmtree(self._temp_dir, ignore_errors=True)
-        self._temp_dir = None
-
     def cleanup_after_persist(self, recorded_path: Path) -> None:
-        """Remove the temporary directory once the take has been copied out."""
+        """Discard the capture session once the take has been filed."""
         parent = Path(recorded_path).parent
-        if self._temp_dir is not None and parent == self._temp_dir:
-            shutil.rmtree(parent, ignore_errors=True)
-            self._temp_dir = None
+        if self._session is not None and parent == self._session:
+            capture.mark_finished(parent)
+            self._cleanup_session()
 
     def set_input_device(self, device: str) -> None:
         self._input_device = (device or "").strip()

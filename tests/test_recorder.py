@@ -214,3 +214,63 @@ def test_device_selector_converts_numeric_index():
     assert _device_selector(" 2 ") == 2
     assert _device_selector("MacBook Air Microphone") == "MacBook Air Microphone"
     assert _device_selector("") is None
+
+
+# -- Stage 1: crash-safe capture -------------------------------------------
+#
+# Mic audio used to live in a list until stop(), so a crash lost the take. The
+# recorder now streams every block to disk in a session directory and finalises
+# it into a WAV on stop. These tests pin the streaming behaviour, not the file
+# format, which the existing tests already cover.
+
+
+def _wait_for(predicate, timeout=2.0):
+    import time
+
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return True
+        time.sleep(0.01)
+    return predicate()
+
+
+def test_capture_reaches_disk_before_stop(monkeypatch):
+    install_fake_stream(monkeypatch, blocks=10)
+    recorder = Recorder()
+    output = recorder.start()
+    raw = output.parent / "audio.raw"
+    assert _wait_for(lambda: raw.exists() and raw.stat().st_size == 10 * BLOCK * 2)
+    # Still recording: nothing has been finalised yet.
+    assert recorder.is_recording
+    assert not output.exists()
+    assert recorder.stop() == output
+
+
+def test_streamed_bytes_are_the_captured_samples(monkeypatch):
+    install_fake_stream(monkeypatch, blocks=3, value=777)
+    recorder = Recorder()
+    output = recorder.start()
+    raw = output.parent / "audio.raw"
+    assert _wait_for(lambda: raw.exists() and raw.stat().st_size == 3 * BLOCK * 2)
+    data = np.frombuffer(raw.read_bytes(), dtype=np.int16)
+    recorder.stop()
+    assert data.tolist() == [777] * (3 * BLOCK)
+
+
+def test_first_sample_time_is_recorded(monkeypatch):
+    install_fake_stream(monkeypatch, blocks=2)
+    recorder = Recorder()
+    recorder.start()
+    assert recorder.first_sample_time is not None
+    recorder.stop()
+
+
+def test_capture_session_is_created_inside_the_given_directory(monkeypatch, tmp_path):
+    install_fake_stream(monkeypatch, blocks=2)
+    session = tmp_path / "svara-session"
+    recorder = Recorder()
+    output = recorder.start(directory=session)
+    assert output.parent == session
+    recorder.stop()
+    assert (session / "take.json").exists()

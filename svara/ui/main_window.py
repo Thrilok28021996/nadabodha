@@ -5,6 +5,7 @@ from __future__ import annotations
 import subprocess
 import sys
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 
 from PySide6.QtCore import QEventLoop, Qt, QThread, QTimer, Signal
@@ -25,14 +26,14 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from .. import feedback, paths
+from .. import capture, feedback, paths
 from ..dictation import DictationController
 from ..hotkey import CarbonHotkey
 from ..logging_setup import AppLogger
 from ..macos import accessibility_trusted, display_hotkey, open_accessibility_settings, request_accessibility
 from ..output import OutputError, ensure_output_root, save_recording, save_summary, save_transcript
 from ..paste import CLIPBOARD_ONLY, FAILED, NO_ACCESSIBILITY, PASTED, SECURE_INPUT, copy_to_clipboard, paste_at_cursor
-from ..recorder import Recorder, RecorderError, persist_recording
+from ..recorder import SAMPLE_RATE, Recorder, RecorderError, persist_recording
 from ..settings import Settings
 from ..summarizer import Summarizer
 from ..system_audio import SystemAudioError, SystemAudioRecorder, mix_wavs
@@ -199,6 +200,7 @@ class MainWindow(QMainWindow):
         self._watch_queue: list[Path] = []
         self._segments: list[Segment] = []
         self._record_sources: list[str] = []
+        self._capture_session: Path | None = None
 
         self._timer = QTimer(self)
         self._timer.setInterval(500)
@@ -234,6 +236,8 @@ class MainWindow(QMainWindow):
         self._refresh_permissions()
 
         self.log.info("ui", "Main window ready")
+        # After the event loop starts, so the prompt has a parent window to sit on.
+        QTimer.singleShot(400, self._recover_unfinished_capture)
 
     # ------------------------------------------------------------------ UI
 
@@ -603,14 +607,19 @@ class MainWindow(QMainWindow):
             return
         source = self.settings.audio_source if self.settings.audio_source in {"microphone", "system", "both"} else "microphone"
         started: list[str] = []
+        session: Path | None = None
+        started_at = datetime.now(timezone.utc)
         try:
+            # One session directory for the whole take, so a crash leaves both
+            # tracks together and recovery can find them.
+            session = capture.new_session(paths.staging_dir())
             if source in {"microphone", "both"}:
-                self.recorder.start()
+                self.recorder.start(directory=session)
                 started.append("microphone")
             if source in {"system", "both"}:
-                self.system_recorder.start()
+                self.system_recorder.start(directory=session)
                 started.append("system")
-        except (RecorderError, SystemAudioError) as error:
+        except (RecorderError, SystemAudioError, OSError) as error:
             self.log.error("recorder", "Could not start recording", error)
             if "microphone" in started:
                 self.recorder.cancel()
@@ -620,9 +629,25 @@ class MainWindow(QMainWindow):
                 except SystemAudioError:
                     pass
                 self.system_recorder.cleanup()
+            if session is not None:
+                capture.discard(session)
             self._set_idle_status(str(error), kind="error")
             QMessageBox.warning(self, "Recording", str(error))
             return
+        self._capture_session = session
+        try:
+            capture.write_meta(
+                session,
+                started_at=started_at,
+                sample_rate=SAMPLE_RATE,
+                sources=started,
+                first_sample_times={
+                    "microphone": self.recorder.first_sample_time,
+                    "system": self.system_recorder.first_sample_time,
+                },
+            )
+        except OSError:
+            pass
         self._record_sources = started
         self._mode = "record"
         self._started_at = time.monotonic()
@@ -661,9 +686,23 @@ class MainWindow(QMainWindow):
             return
         if problems:
             self.log.warn("recorder", "Part of the recording failed", {"problems": problems})
+        session = self._capture_session
         try:
             if mic_path and system_path:
-                recorded = mix_wavs([mic_path, system_path], mic_path.parent / "combined.wav")
+                offsets = capture.audio_offsets(
+                    [self.recorder.first_sample_time, self.system_recorder.first_sample_time],
+                    sample_rate=SAMPLE_RATE,
+                )
+                target = (session or mic_path.parent) / "mixed.wav"
+                recorded = mix_wavs([mic_path, system_path], target, offsets=offsets)
+                self.log.info(
+                    "recorder",
+                    "Aligned and mixed microphone with system audio",
+                    {
+                        "offsets_samples": offsets,
+                        "offset_ms": [round(value * 1000 / SAMPLE_RATE, 1) for value in offsets],
+                    },
+                )
             else:
                 recorded = mic_path or system_path
             assert recorded is not None
@@ -677,6 +716,47 @@ class MainWindow(QMainWindow):
     def _output_root(self) -> Path:
         configured = (self.settings.output_dir or "").strip()
         return Path(configured).expanduser() if configured else paths.user_data_dir() / "output"
+
+    def _recover_unfinished_capture(self) -> None:
+        """Offer to finish a take that a crash interrupted.
+
+        Capture is streamed to a staging session, so whatever was recorded before
+        the app died is still on disk. The newest session is offered here; the
+        rest are left for the next launch rather than queued silently.
+        """
+        try:
+            takes = capture.find_unfinished(paths.staging_dir())
+        except OSError as error:
+            self.log.warn("recorder", "Could not scan for unfinished recordings", str(error))
+            return
+        if not takes:
+            return
+        take = takes[-1]
+        when = take.started_at.strftime("%Y-%m-%d %H:%M") if take.started_at else "an earlier session"
+        answer = QMessageBox.question(
+            self,
+            "Unfinished recording",
+            f"Svara was recording when it last stopped at {when}.\n\nTranscribe the audio it captured?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.Yes,
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            self.log.info("recorder", "Recovery declined", {"session": str(take.session)})
+            return
+        try:
+            audio = capture.recover_audio(take, sample_rate=SAMPLE_RATE)
+        except (OSError, ValueError, SystemAudioError) as error:
+            self.log.error("recorder", "Could not recover the unfinished recording", error)
+            self._set_idle_status(f"Could not recover the unfinished recording: {error}", kind="error")
+            return
+        self.log.info(
+            "recorder",
+            "Recovered unfinished recording",
+            {"session": str(take.session), "audio": str(audio)},
+        )
+        self._handle_completed_recording(audio, origin="transcription")
+        capture.mark_finished(take.session)
+        capture.discard(take.session)
 
     def _prepare_output_folder(self) -> None:
         try:
@@ -706,6 +786,7 @@ class MainWindow(QMainWindow):
             self._set_idle_status(f"Output folder unavailable — saved to {saved}")
         self.recorder.cleanup_after_persist(recorded)
         self.system_recorder.cleanup()
+        self._capture_session = None
         self._transcribe(saved, origin=origin)
 
     def _reset_record_button(self) -> None:

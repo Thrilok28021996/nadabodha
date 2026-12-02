@@ -8,6 +8,7 @@
 import AVFoundation
 import CoreMedia
 import Foundation
+import QuartzCore
 import ScreenCaptureKit
 
 final class SystemAudioRecorder: NSObject, SCStreamOutput, SCStreamDelegate {
@@ -15,6 +16,7 @@ final class SystemAudioRecorder: NSObject, SCStreamOutput, SCStreamDelegate {
     private var stream: SCStream?
     private var file: AVAudioFile?
     private var frames = 0
+    private var firstBufferReported = false
 
     init(output: URL) {
         self.output = output
@@ -64,6 +66,14 @@ final class SystemAudioRecorder: NSObject, SCStreamOutput, SCStreamDelegate {
 
     func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
         guard type == .audio, sampleBuffer.isValid else { return }
+        // Stamp the first buffer on the monotonic clock (≈ mach_absolute_time,
+        // the clock Python's time.monotonic() reads) so the mic track can be
+        // aligned against this one instead of being summed at index 0.
+        if !firstBufferReported {
+            firstBufferReported = true
+            FileHandle.standardError.write(
+                "first-buffer \(CACurrentMediaTime())\n".data(using: .utf8)!)
+        }
         guard let description = CMSampleBufferGetFormatDescription(sampleBuffer) else { return }
         let format = AVAudioFormat(cmAudioFormatDescription: description)
         if file == nil {
