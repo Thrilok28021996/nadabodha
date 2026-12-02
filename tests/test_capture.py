@@ -133,3 +133,19 @@ def test_recovery_of_a_microphone_only_take_returns_its_wav(tmp_path):
 
     with wave.open(str(audio), "rb") as handle:
         assert handle.getnframes() == 8
+
+
+def test_a_dictation_take_is_never_offered_for_recovery(tmp_path):
+    # Dictation keeps no audio: filing a crashed take as a note would be wrong,
+    # and the caller deletes the session as soon as the text lands.
+    session = capture.new_session(tmp_path)
+    _raw(session)
+    capture.write_meta(session, started_at=datetime.now(timezone.utc), kind="dictation")
+    assert capture.find_unfinished(tmp_path) == []
+
+
+def test_a_meeting_take_is_offered_for_recovery(tmp_path):
+    session = capture.new_session(tmp_path)
+    _raw(session)
+    capture.write_meta(session, started_at=datetime.now(timezone.utc), kind="meeting")
+    assert [take.session for take in capture.find_unfinished(tmp_path)] == [session]

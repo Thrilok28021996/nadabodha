@@ -125,7 +125,7 @@ class DictationController(QObject):
         if self._can_start is not None and not self._can_start():
             return
         try:
-            self._recorder.start()
+            self._recorder.start(kind="dictation")
         except RecorderError as error:
             self.failed.emit(str(error))
             return
