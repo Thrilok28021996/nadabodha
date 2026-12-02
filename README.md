@@ -21,6 +21,11 @@ transcript and summary, with the audio beside it. Mic audio is streamed to disk
   to transcribe it on the next launch.
 - Runtime failures are written to a JSON-lines log for later diagnosis.
 - Catppuccin Mocha (default) and Latte themes, selectable in Settings.
+- Live preview while dictating: the floating pill shows the words two
+  consecutive decodes agree on, so you can see it is working. Nothing is typed
+  into your app until the take ends. It starts after four seconds of speech —
+  a preview decode holds the GPU thread, and one in flight when you stop adds
+  ~0.9 s to the paste. `Settings → Show live text while dictating` turns it off.
 - Dictation feedback: a short chime when the transcript is ready, a
   Notification Center banner when the text is only on the clipboard, and a
   “ready to paste” card next to the cursor.

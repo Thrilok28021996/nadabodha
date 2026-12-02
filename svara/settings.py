@@ -176,6 +176,7 @@ class Settings:
     dictation_paste_enabled: bool = True
     dictation_hotkey: str = "<alt>+<space>"
     recording_hotkey: str = "<cmd>+<shift>+r"
+    dictation_partials: bool = True
     dictation_chime: bool = True
     dictation_notification: bool = True
     max_recording_minutes: int = 0

@@ -31,6 +31,7 @@ from ..dictation import DictationController
 from ..hotkey import CarbonHotkey
 from ..logging_setup import AppLogger
 from ..macos import accessibility_trusted, display_hotkey, open_accessibility_settings, request_accessibility
+from ..partials import PartialStreamer
 from ..notes import (
     Note,
     NoteError,
@@ -236,6 +237,9 @@ class MainWindow(QMainWindow):
         self.dictation.finished.connect(self._on_dictation_finished)
         self.dictation.failed.connect(self._on_dictation_failed)
         self.dictation.listening_changed.connect(self._on_dictation_listening_changed)
+
+        self.partials = PartialStreamer(SAMPLE_RATE, self)
+        self.partials.text_changed.connect(self._on_partial_text)
 
         self.watch = WatchFolder(self)
         self.watch.file_ready.connect(self._on_watch_file)
@@ -910,11 +914,18 @@ class MainWindow(QMainWindow):
         self._started_at = time.monotonic()
         self._timer.start()
         self.dictate_button.setText("Stop dictation")
-        self.log.info("dictation", "Dictation started")
+        if self.settings.dictation_partials:
+            self.partials.start(
+                self._transcriber(), self.recorder, transcribe_options("dictation", self.settings)
+            )
+        self.log.info("dictation", "Dictation started", {"partials": self.partials.running})
         self._set_idle_status("Dictating…", kind="recording")
         self._update_buttons()
 
     def _on_dictation_finished(self, recorded: str) -> None:
+        # Stop the preview first: its decode holds the one MLX thread, and the
+        # final pass must not queue behind a stale one.
+        self.partials.stop()
         self.log.info("dictation", "Dictation finished", {"recording": recorded})
         self.dictate_button.setText("Dictate")
         self._timer.stop()
@@ -924,6 +935,7 @@ class MainWindow(QMainWindow):
         self._handle_completed_recording(Path(recorded), origin="dictation")
 
     def _on_dictation_failed(self, message: str) -> None:
+        self.partials.stop()
         self.dictate_button.setText("Dictate")
         self._timer.stop()
         self.elapsed_label.setText("00:00")
@@ -997,6 +1009,11 @@ class MainWindow(QMainWindow):
             self._banner_message("Could not copy the text", BANNER_ERROR, 4000)
         self._dictation_feedback(text, copied=(result != FAILED), failed=(result == FAILED))
         self._show_paste_toast(text, result)
+
+    def _on_partial_text(self, text: str) -> None:
+        """Live preview while speaking. Pill only: nothing is typed yet."""
+        if self.dictation.dictating:
+            self._banner_message(f"Listening… {text}", timeout_ms=0)
 
     def _write_note_transcript(self, text: str) -> Path | None:
         note = self._current_note
@@ -1585,6 +1602,7 @@ class MainWindow(QMainWindow):
             event.ignore()
             return
         try:
+            self.partials.stop()
             if self.dictation.dictating:
                 self.dictation.cancel()
             if self.recorder.is_recording:

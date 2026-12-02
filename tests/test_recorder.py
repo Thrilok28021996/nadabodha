@@ -274,3 +274,31 @@ def test_capture_session_is_created_inside_the_given_directory(monkeypatch, tmp_
     assert output.parent == session
     recorder.stop()
     assert (session / "take.json").exists()
+
+
+# -- Stage 4: recent audio for the live preview -----------------------------
+
+
+def test_recent_audio_returns_what_was_just_captured(monkeypatch):
+    install_fake_stream(monkeypatch, blocks=5, value=500)
+    recorder = Recorder()
+    recorder.start()
+    assert _wait_for(lambda: recorder.recent_audio(10).size == 5 * BLOCK)
+    recent = recorder.recent_audio(10)
+    assert recent.dtype == np.int16
+    assert recent.tolist() == [500] * (5 * BLOCK)
+    recorder.stop()
+
+
+def test_recent_audio_is_capped_by_the_requested_window(monkeypatch):
+    install_fake_stream(monkeypatch, blocks=10, value=700)
+    recorder = Recorder()
+    recorder.start()
+    assert _wait_for(lambda: recorder.recent_audio(10).size == 10 * BLOCK)
+    # Ask for 0.2 s at 16 kHz = 3200 samples, fewer than were captured.
+    assert recorder.recent_audio(0.2).size == 3200
+    recorder.stop()
+
+
+def test_recent_audio_is_empty_before_a_take():
+    assert Recorder().recent_audio(5).size == 0
