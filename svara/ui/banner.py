@@ -21,7 +21,9 @@ ERROR = "error"
 _DOT_COLORS = {BUSY: "#cba6f7", SUCCESS: "#a6e3a1", ERROR: "#f38ba8"}
 
 
-def pin_window_to_every_space(widget: QWidget, *, order_front: bool = False) -> None:
+def pin_window_to_every_space(
+    widget: QWidget, *, order_front: bool = False, reorder: bool = False
+) -> dict:
     """Order a macOS window above other apps, on every Space and fullscreen.
 
     A plain Qt.Tool window is ordered on Svara's own Space, so a maximised or
@@ -36,41 +38,75 @@ def pin_window_to_every_space(widget: QWidget, *, order_front: bool = False) -> 
     app's own ordering rules and will not put a window over another app's
     fullscreen Space.
     """
+    report: dict = {
+        "applied": False,
+        "reason": "",
+        "level": None,
+        "behaviour": None,
+        "on_active_space": None,
+        "visible": None,
+        "reordered": False,
+    }
     application = QGuiApplication.instance()
     if application is None or application.platformName() != "cocoa":
         # winId() is not an NSView on offscreen/minimal platforms; touching it
         # through PyObjC segfaults.
-        return
+        report["reason"] = "not-cocoa"
+        return report
     try:
         import objc
         from AppKit import (
-            NSStatusWindowLevel,
+            NSScreenSaverWindowLevel,
             NSWindowCollectionBehaviorCanJoinAllSpaces,
             NSWindowCollectionBehaviorFullScreenAuxiliary,
             NSWindowCollectionBehaviorIgnoresCycle,
             NSWindowCollectionBehaviorStationary,
         )
-    except Exception:  # noqa: BLE001 - non-macOS or PyObjC missing
-        return
+    except Exception as error:  # noqa: BLE001 - non-macOS or PyObjC missing
+        report["reason"] = f"pyobjc-unavailable ({error})"
+        return report
     try:
         view = objc.objc_object(c_void_p=int(widget.winId()))
         window = view.window()
         if window is None:
-            return
+            # winId() made an NSView but no NSWindow yet; the caller is showing
+            # the widget for the first time and must pin again afterwards.
+            report["reason"] = "no-nswindow"
+            return report
         behaviour = (
             NSWindowCollectionBehaviorCanJoinAllSpaces
             | NSWindowCollectionBehaviorFullScreenAuxiliary
             | NSWindowCollectionBehaviorStationary
             | NSWindowCollectionBehaviorIgnoresCycle
         )
+        if reorder and window.isVisible():
+            # A window already ordered into one Space does not move when its
+            # collection behaviour is set: taking it out and ordering it again is
+            # what puts it in the Space that is active now (e.g. another app's
+            # fullscreen Space). The banner is one reused window, so without this
+            # it appears on the desktop and vanishes in fullscreen.
+            window.orderOut_(None)
+            report["reordered"] = True
         window.setCollectionBehavior_(behaviour)
-        window.setLevel_(NSStatusWindowLevel)
+        # Above the status level: another app's fullscreen window sits in its own
+        # Space and only an overlay ordered higher reliably appears over it. This
+        # is the level HUD/overlay apps use for exactly this.
+        window.setLevel_(NSScreenSaverWindowLevel)
         window.setHidesOnDeactivate_(False)
         window.setCanHide_(False)
         if order_front:
             window.orderFrontRegardless()
-    except Exception:  # noqa: BLE001 - cosmetic; never break dictation
-        return
+    except Exception as error:  # noqa: BLE001 - cosmetic; never break dictation
+        report["reason"] = f"failed ({error})"
+        return report
+    report.update(
+        applied=True,
+        level=int(window.level()),
+        behaviour=int(window.collectionBehavior()),
+        on_active_space=bool(window.isOnActiveSpace()),
+        visible=bool(window.isVisible()),
+    )
+    return report
 
 
 class StatusBanner(QWidget):
@@ -121,6 +157,7 @@ class StatusBanner(QWidget):
         self._pulse = QTimer(self)
         self._pulse.setInterval(420)
         self._pulse.timeout.connect(self._tick)
+        self._pin_logged = False
         self._hide_timer = QTimer(self)
         self._hide_timer.setSingleShot(True)
         self._hide_timer.timeout.connect(self.hide)
@@ -146,11 +183,29 @@ class StatusBanner(QWidget):
         self.show()
         self.raise_()
         # Re-assert, then order above whatever app currently owns the screen.
-        self._pin_to_every_space(order_front=True)
+        report = self._pin_to_every_space(order_front=True, reorder=True)
+        self._log_pin(report)
 
-    def _pin_to_every_space(self, *, order_front: bool = False) -> None:
+    def _log_pin(self, report: dict) -> None:
+        """Record the first pin of this banner, so a pill that never appears can
+        be told apart from one placed off-screen or ordered underneath."""
+        if self._pin_logged:
+            return
+        self._pin_logged = True
+        try:
+            from ..logging_setup import get_logger
+
+            logger = get_logger()
+        except Exception:  # noqa: BLE001 - logging must never break the pill
+            return
+        if report.get("applied"):
+            logger.info("banner", "Pinned pill above every space", report)
+        else:
+            logger.warn("banner", "Could not pin the pill to every space", report)
+
+    def _pin_to_every_space(self, *, order_front: bool = False, reorder: bool = False) -> dict:
         """Make the banner float over other apps, their windows and their spaces."""
-        pin_window_to_every_space(self, order_front=order_front)
+        return pin_window_to_every_space(self, order_front=order_front, reorder=reorder)
 
     def _tick(self) -> None:
         self._dot.setText("○" if self._dot.text() == "●" else "●")

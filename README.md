@@ -26,6 +26,9 @@ transcript and summary, with the audio beside it. Mic audio is streamed to disk
   into your app until the take ends. It starts after four seconds of speech —
   a preview decode holds the GPU thread, and one in flight when you stop adds
   ~0.9 s to the paste. `Settings → Show live text while dictating` turns it off.
+- The pill floats over other apps, including a fullscreen one: it is re-ordered
+  into the active Space on every show, since a window already placed in one Space
+  does not move when its collection behaviour changes.
 - Dictation feedback: a short chime when the transcript is ready, a
   Notification Center banner when the text is only on the clipboard, and a
   “ready to paste” card next to the cursor.
