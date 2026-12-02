@@ -167,6 +167,7 @@ class StatusBanner(QWidget):
         self._pulse.setInterval(420)
         self._pulse.timeout.connect(self._tick)
         self._pin_logged = False
+        self._activated_for_space = False
         self._hide_timer = QTimer(self)
         self._hide_timer.setSingleShot(True)
         self._hide_timer.timeout.connect(self.hide)
@@ -178,6 +179,7 @@ class StatusBanner(QWidget):
             # Log the first pin of each visible period: a second show in another
             # Space is exactly the case that needs diagnosing.
             self._pin_logged = False
+            self._activated_for_space = False
         self._text.setText(text)
         color = _DOT_COLORS.get(kind, _DOT_COLORS[BUSY])
         self._dot.setStyleSheet(f"color: {color}; font-size: 11px;")
@@ -197,7 +199,45 @@ class StatusBanner(QWidget):
         self.raise_()
         # Re-assert, then order above whatever app currently owns the screen.
         report = self._pin_to_every_space(order_front=True, reorder=True)
+        if report.get("on_active_space") is False and not self._activated_for_space:
+            # macOS will not let another app's window join a fullscreen Space,
+            # whatever the collection behaviour says -- it reports the window as
+            # not on the active Space and the pill stays invisible. The one
+            # thing that does work is ordering it while our own app is active,
+            # so briefly take activation and hand it straight back.
+            self._activated_for_space = True
+            report = self._activate_then_pin(report)
         self._log_pin(report)
+
+    def _activate_then_pin(self, report: dict) -> dict:
+        """Take activation long enough to place the pill, then hand it back.
+
+        Called only when macOS says the window is not on the active Space, which
+        is the fullscreen case. The previously frontmost app is reactivated a
+        moment later so dictated text still lands where the caret is.
+        """
+        try:
+            from AppKit import NSApplicationActivateIgnoringOtherApps, NSRunningApplication, NSWorkspace
+        except Exception:  # noqa: BLE001 - PyObjC missing; nothing to do
+            report["reason"] = "no-pyobjc-for-activation"
+            return report
+        try:
+            previous = NSWorkspace.sharedWorkspace().frontmostApplication()
+            current = NSRunningApplication.currentApplication()
+            if previous is not None and previous.processIdentifier() == current.processIdentifier():
+                return report  # Svara is already frontmost: nothing to join
+            current.activateWithOptions_(NSApplicationActivateIgnoringOtherApps)
+            pinned = self._pin_to_every_space(order_front=True, reorder=True)
+            pinned["activated"] = True
+            if previous is not None:
+                QTimer.singleShot(
+                    350,
+                    lambda: previous.activateWithOptions_(NSApplicationActivateIgnoringOtherApps),
+                )
+            return pinned
+        except Exception as error:  # noqa: BLE001 - cosmetic; never break dictation
+            report["reason"] = f"activation-failed ({error})"
+            return report
 
     def _log_pin(self, report: dict) -> None:
         """Record the first pin of this banner, so a pill that never appears can
