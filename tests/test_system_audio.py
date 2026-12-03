@@ -100,3 +100,83 @@ def test_first_buffer_time_is_read_from_the_helper_output():
     assert parse_first_buffer_time(output) == pytest.approx(7412.5321)
     assert parse_first_buffer_time(["first-buffer not-a-number"]) is None
     assert parse_first_buffer_time([]) is None
+
+
+# -- the call site and the signature have to agree -------------------------
+#
+# main_window passes the capture session to start(); the class only took it in
+# __init__, so every "Record from: System/Both" take raised TypeError *after*
+# the microphone had already opened.
+
+
+def test_start_accepts_a_capture_session(monkeypatch, tmp_path):
+    import io
+
+    class FakeProcess:
+        def __init__(self, args, **kwargs):
+            self.args = args
+            self.stderr = io.StringIO("screen capture access=true\nfirst-buffer 1.5\nrecording\n")
+            self.returncode = None
+
+        def poll(self):
+            return None
+
+        def terminate(self):
+            pass
+
+        def kill(self):
+            pass
+
+        def wait(self, timeout=None):
+            self.returncode = 0
+            return 0
+
+    monkeypatch.setattr(system_audio, "available", lambda: True)
+    monkeypatch.setattr(system_audio.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(system_audio.subprocess, "Popen", FakeProcess)
+    monkeypatch.setattr(system_audio, "helper_path", lambda: tmp_path / "helper")
+
+    session = tmp_path / "svara-session"
+    recorder = system_audio.SystemAudioRecorder(helper=tmp_path / "helper")
+    path = recorder.start(directory=session)
+
+    assert path.parent == session, "system audio must join the take's session"
+    assert path == session / "system.wav"
+    assert session.is_dir()
+    recorder.cleanup()
+    assert session.is_dir(), "a caller's session is never deleted by the recorder"
+
+
+def test_start_without_a_directory_uses_its_own(tmp_path, monkeypatch):
+    import io
+
+    class FakeProcess:
+        def __init__(self, args, **kwargs):
+            self.args = args
+            self.stderr = io.StringIO("recording\n")
+            self.returncode = None
+
+        def poll(self):
+            return None
+
+        def terminate(self):
+            pass
+
+        def kill(self):
+            pass
+
+        def wait(self, timeout=None):
+            self.returncode = 0
+            return 0
+
+    monkeypatch.setattr(system_audio, "available", lambda: True)
+    monkeypatch.setattr(system_audio.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(system_audio.subprocess, "Popen", FakeProcess)
+    monkeypatch.setattr(system_audio, "helper_path", lambda: tmp_path / "helper")
+
+    recorder = system_audio.SystemAudioRecorder(helper=tmp_path / "helper")
+    path = recorder.start()
+    assert path.parent.name.startswith("svara-system-")
+    session = path.parent
+    recorder.cleanup()
+    assert not session.exists(), "a directory the recorder owns is removed on cleanup"

@@ -166,3 +166,32 @@ def test_a_press_does_not_run_the_handler_synchronously(window, monkeypatch):
     assert calls == [], "the handler must be deferred to the GUI thread"
     QApplication.processEvents()
     assert calls == [1]
+
+
+def test_recording_with_both_sources_uses_one_session(window, tmp_path, monkeypatch):
+    """The call site passes a session to both recorders. This is the path that
+    raised TypeError after the microphone opened, and no test covered it."""
+    created = {}
+
+    def fake_mic_start(directory=None, kind="recording"):
+        created["mic"] = directory
+        session = Path(directory)
+        session.mkdir(parents=True, exist_ok=True)
+        wav = session / "recording-1.wav"
+        _wav(wav, seconds=1)
+        return wav
+
+    def fake_system_start(directory=None):
+        created["system"] = directory
+        return Path(directory) / "system.wav"
+
+    monkeypatch.setattr(window.recorder, "start", fake_mic_start)
+    monkeypatch.setattr(window.system_recorder, "start", fake_system_start)
+    window.settings.audio_source = "both"
+
+    window._start_recording()
+
+    assert window._mode == "record", "a both-source take must actually start"
+    assert created["mic"] is not None
+    assert created["mic"] == created["system"], "one session directory for the take"
+    window._mode = None

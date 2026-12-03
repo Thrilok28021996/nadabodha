@@ -128,7 +128,13 @@ class SystemAudioRecorder:
             if stamp is not None and self.first_sample_time is None:
                 self.first_sample_time = stamp
 
-    def start(self) -> Path:
+    def start(self, directory: Path | None = None) -> Path:
+        """Start the helper. ``directory`` joins an existing capture session.
+
+        The call site passes the session directory here, the same way the
+        microphone recorder takes one; without this the signature and the call
+        disagreed and only "Record from: System/Both" ever noticed.
+        """
         if self._process is not None:
             raise SystemAudioError("System audio is already recording")
         if not available():
@@ -136,6 +142,8 @@ class SystemAudioRecorder:
                 "System audio capture is unavailable: the ScreenCaptureKit helper is missing."
             )
         assert self._helper is not None
+        if directory is not None:
+            self._directory = Path(directory)
         if self._directory is not None:
             try:
                 self._directory.mkdir(parents=True, exist_ok=True)
