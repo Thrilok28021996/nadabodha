@@ -213,8 +213,13 @@ class StatusBanner(QWidget):
             logger = get_logger()
         except Exception:  # noqa: BLE001 - logging must never break the pill
             return
+        reason = str(report.get("reason") or "")
         if report.get("applied"):
             logger.info("banner", "Pinned pill above every space", report)
+        elif reason.startswith("headless-platform"):
+            # A test run, not a user's session: this used to write warnings into
+            # the real log every time the suite started.
+            logger.info("banner", "Pill not pinned (headless platform)", report)
         else:
             logger.warn("banner", "Could not pin the pill to every space", report)
 
