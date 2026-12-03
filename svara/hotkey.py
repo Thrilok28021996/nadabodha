@@ -103,10 +103,27 @@ class _EventTypeSpec(ctypes.Structure):
 _CALLBACK = ctypes.CFUNCTYPE(ctypes.c_int32, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p)
 
 
+def _log_callback_failure(label: str, error: BaseException) -> None:
+    """Record a hotkey callback that raised, with its traceback."""
+    import traceback
+
+    try:
+        from .logging_setup import get_logger
+
+        get_logger().error(
+            "hotkey",
+            f"Hotkey callback failed ({label})",
+            {"type": type(error).__name__, "message": str(error), "traceback": traceback.format_exc()},
+        )
+    except Exception:  # noqa: BLE001 - logging must not break the event handler
+        pass
+
+
 class CarbonHotkey:
     """A single system-wide hotkey registered with Carbon."""
 
     def __init__(self, hotkey: str, callback: Callable[[], None]) -> None:
+        self._label = hotkey
         self.keycode, self.modifiers = parse_hotkey(hotkey)
         self._callback = callback
         self._id = next(_ids)
@@ -207,8 +224,10 @@ class CarbonHotkey:
             return EVENT_NOT_HANDLED
         try:
             self._callback()
-        except Exception:  # noqa: BLE001 - a Carbon callback must never throw
-            pass
+        except Exception as error:  # noqa: BLE001 - a Carbon callback must never throw
+            # Returning 0 is required, but swallowing the failure silently hid a
+            # real bug for hours: a hotkey that raised left no trace anywhere.
+            _log_callback_failure(self._label, error)
         return 0
 
     def stop(self) -> None:

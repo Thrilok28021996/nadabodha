@@ -125,3 +125,44 @@ def test_an_imported_file_is_copied_into_the_imported_folder(window, tmp_path):
     assert source.is_file(), "the user's own file is left where it was"
     audio, _origin = window.transcribed[-1]
     assert audio == note.audio
+
+
+# -- the recording hotkey is marshalled onto the GUI thread ----------------
+#
+# Carbon dispatches the registered hotkey itself, not through Qt. Dictation has
+# always re-entered the GUI thread through a queued signal; the recording hotkey
+# did not, and touched widgets from wherever the callback arrived.
+
+
+def test_recording_hotkey_re_enters_through_a_queued_signal(window, monkeypatch):
+    captured = {}
+
+    class FakeHotkey:
+        def __init__(self, hotkey, callback):
+            captured["hotkey"] = hotkey
+            captured["callback"] = callback
+
+        def start(self):
+            captured["started"] = True
+
+        def stop(self):
+            pass
+
+    monkeypatch.setattr(main_window_module, "CarbonHotkey", FakeHotkey)
+    window.settings.recording_hotkey = "<cmd>+<shift>+r"
+    window._apply_recording_hotkey()
+
+    assert captured["started"] is True
+    assert captured["callback"] == window.recording_hotkey_pressed.emit, (
+        "the Carbon callback must emit the signal, not call the handler directly"
+    )
+
+
+def test_a_press_does_not_run_the_handler_synchronously(window, monkeypatch):
+    """Queued, so the handler runs on the event loop rather than inside Carbon."""
+    calls = []
+    monkeypatch.setattr(window, "_on_recording_hotkey", lambda: calls.append(1))
+    window.recording_hotkey_pressed.emit()
+    assert calls == [], "the handler must be deferred to the GUI thread"
+    QApplication.processEvents()
+    assert calls == [1]
