@@ -508,6 +508,11 @@ class MainWindow(QMainWindow):
         self.log.info("hotkey", "Recording hotkey registered", {"hotkey": hotkey})
 
     def _on_recording_hotkey(self) -> None:
+        # Logged first, on purpose: "the key did nothing" has three very
+        # different causes -- Carbon never delivered it, it was ignored, or the
+        # recorder refused -- and only this record separates the first from the
+        # other two.
+        self.log.info("hotkey", "Recording hotkey pressed")
         if self.dictation.dictating:
             self.log.info("hotkey", "Recording hotkey ignored while dictating")
             return
@@ -678,6 +683,17 @@ class MainWindow(QMainWindow):
             or self.recorder.is_recording
             or self.system_recorder.recording
         ):
+            self.log.info(
+                "recorder",
+                "Recording not started",
+                {
+                    "busy": self._busy,
+                    "mode": self._mode,
+                    "dictating": self.dictation.dictating,
+                    "mic_recording": self.recorder.is_recording,
+                    "system_recording": self.system_recorder.recording,
+                },
+            )
             return
         source = self.settings.audio_source if self.settings.audio_source in {"microphone", "system", "both"} else "microphone"
         started: list[str] = []
