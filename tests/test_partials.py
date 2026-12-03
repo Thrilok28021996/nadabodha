@@ -7,9 +7,10 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 import numpy as np
 import pytest
 from PySide6.QtCore import QCoreApplication
+from PySide6.QtTest import QTest
 
 from svara import partials as partials_module
-from svara.partials import PartialStreamer, confirmed_prefix, preview
+from svara.partials import PartialStreamer, confirmed_prefix, is_silent, preview
 
 
 @pytest.fixture(scope="module")
@@ -59,11 +60,19 @@ def test_short_text_is_shown_whole():
 
 
 class FakeRecorder:
-    def __init__(self, samples: int) -> None:
+    """Audible by default: silence is now skipped before any decode."""
+
+    def __init__(self, samples: int, value: int = 9000) -> None:
         self._samples = samples
+        self._value = value
 
     def recent_audio(self, seconds: float = 15.0) -> np.ndarray:
-        return np.zeros(self._samples, dtype=np.int16)
+        return np.full(self._samples, self._value, dtype=np.int16)
+
+
+class SilentRecorder(FakeRecorder):
+    def __init__(self, samples: int) -> None:
+        super().__init__(samples, value=0)
 
 
 class FakeTranscriber:
@@ -152,3 +161,69 @@ def test_no_preview_during_the_first_seconds_of_a_take(app, monkeypatch):
     streamer.wait_for_idle()
     assert transcriber.calls == 1
     streamer.stop()
+
+
+def test_a_second_tick_survives_the_first_worker_being_deleted(app, monkeypatch):
+    """Regression: a finished QThread is deleteLater()-ed, and touching the
+    surviving wrapper raised "Internal C++ object already deleted" inside the
+    timer slot. That killed the preview after its first decode, silently."""
+    transcriber = FakeTranscriber(["hello there my", "hello there my friend"])
+    streamer, seen = _streamer(app, FakeRecorder(samples=96000), transcriber, monkeypatch)
+
+    streamer._tick()
+    # Let the worker finish and be deleted *without* clearing the reference the
+    # way wait_for_idle does -- this is what production does.
+    for _ in range(50):
+        app.processEvents()
+        QTest.qWait(10)
+        if streamer._in_flight == 0:
+            break
+    assert streamer._in_flight == 0
+
+    streamer._tick()  # must not raise
+    streamer.wait_for_idle()
+    app.processEvents()
+    assert transcriber.calls == 2
+    assert seen, "the second decode has to be able to confirm text"
+
+
+def test_in_flight_never_goes_negative(app, monkeypatch):
+    transcriber = FakeTranscriber(["a b c"])
+    streamer, _seen = _streamer(app, FakeRecorder(samples=96000), transcriber, monkeypatch)
+    streamer._on_text("")  # a stray signal must not corrupt the counter
+    assert streamer._in_flight == 0
+
+
+# -- silence ---------------------------------------------------------------
+
+
+def test_silence_is_recognised_from_the_tail():
+    quiet = np.zeros(32000, dtype=np.int16)
+    assert is_silent(quiet, 16000) is True
+    loud = np.full(32000, 8000, dtype=np.int16)
+    assert is_silent(loud, 16000) is False
+
+
+def test_a_loud_past_with_a_silent_tail_is_silent():
+    import numpy as np  # local import keeps the module import list honest
+
+    samples = np.concatenate([np.full(32000, 12000, dtype=np.int16), np.zeros(32000, dtype=np.int16)])
+    assert is_silent(samples, 16000) is True, "the question is whether the user is speaking now"
+
+
+def test_a_silent_buffer_is_never_decoded(app, monkeypatch):
+    """A silent window makes Whisper run its whole temperature fallback chain,
+    which costs 5-6 s of the one MLX thread the final paste also needs."""
+    transcriber = FakeTranscriber(["should not be called"])
+    streamer, _seen = _streamer(app, SilentRecorder(samples=96000), transcriber, monkeypatch)
+    streamer._tick()
+    streamer.wait_for_idle()
+    assert transcriber.calls == 0
+
+
+def test_speech_is_still_decoded(app, monkeypatch):
+    transcriber = FakeTranscriber(["hello there"])
+    streamer, _seen = _streamer(app, FakeRecorder(samples=96000), transcriber, monkeypatch)
+    streamer._tick()
+    streamer.wait_for_idle()
+    assert transcriber.calls == 1
