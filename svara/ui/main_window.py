@@ -184,6 +184,12 @@ class _ModelDownloadWorker(QThread):
 
 
 class MainWindow(QMainWindow):
+    #: Carbon dispatches a registered hotkey itself, not through Qt, so the
+    #: callback reaches the handler from outside the GUI thread. Dictation has
+    #: always marshalled this through a queued connection; the recording hotkey
+    #: did not, and touched widgets and a QTimer from wherever it arrived.
+    recording_hotkey_pressed = Signal()
+
     def __init__(
         self,
         settings: Settings,
@@ -249,6 +255,9 @@ class MainWindow(QMainWindow):
         self.watch = WatchFolder(self)
         self.watch.file_ready.connect(self._on_watch_file)
 
+        self.recording_hotkey_pressed.connect(
+            self._on_recording_hotkey, Qt.ConnectionType.QueuedConnection
+        )
         self._apply_settings()
         self._prepare_output_folder()
         self._set_idle_status("Ready")
@@ -499,7 +508,7 @@ class MainWindow(QMainWindow):
         if not hotkey:
             return
         try:
-            handle = CarbonHotkey(hotkey, self._on_recording_hotkey)
+            handle = CarbonHotkey(hotkey, self.recording_hotkey_pressed.emit)
             handle.start()
         except Exception as error:  # noqa: BLE001 - reported in the log
             self.log.warn("hotkey", f"Recording hotkey unavailable: {error}", {"hotkey": hotkey})
@@ -723,6 +732,29 @@ class MainWindow(QMainWindow):
                 capture.discard(session)
             self._set_idle_status(str(error), kind="error")
             QMessageBox.warning(self, "Recording", str(error))
+            return
+        except Exception as error:  # noqa: BLE001 - see below
+            # Anything unexpected here used to escape into the Carbon callback,
+            # which swallows it: the microphone stayed open, _mode stayed None,
+            # and every later press was refused with no explanation.
+            import traceback
+
+            self.log.error(
+                "recorder",
+                "Recording could not start",
+                {"type": type(error).__name__, "message": str(error), "traceback": traceback.format_exc()},
+            )
+            if "microphone" in started:
+                self.recorder.cancel()
+            if "system" in started:
+                try:
+                    self.system_recorder.stop()
+                except SystemAudioError:
+                    pass
+                self.system_recorder.cleanup()
+            if session is not None:
+                capture.discard(session)
+            self._set_idle_status(f"Recording could not start: {error}", kind="error")
             return
         self._capture_session = session
         try:
